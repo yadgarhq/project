@@ -181,6 +181,7 @@ fn a_canonical_repo_is_two_lowercase_segments() {
         "my_org/my-repo.v2",
         "0/9",
         "a/.b",
+        "a/b.git",
     ] {
         assert!(register::is_canonical_repo(repo), "{repo:?}");
     }
@@ -202,7 +203,6 @@ fn a_non_canonical_repo_is_refused() {
         "a//b",
         "A/b",
         "a/B",
-        "a/b.git",
         "a/b.GIT",
         "https://github.com/a/b",
         "github.com:a/b",

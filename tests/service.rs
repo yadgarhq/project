@@ -114,6 +114,8 @@ struct Recorded {
     resolve_timeouts: Vec<Option<Duration>>,
     /// The same, for each `ListProjects`.
     list_timeouts: Vec<Option<Duration>>,
+    /// The same, for each `RegisterProject`.
+    register_timeouts: Vec<Option<Duration>>,
 }
 
 /// The `grpc-timeout` a store call arrived with, as a `Duration`: the value the
@@ -195,11 +197,12 @@ impl ProjectDbService for MockDb {
         request: Request<pb::RegisterProjectRequest>,
     ) -> Result<Response<pb::RegisterProjectResponse>, Status> {
         // `RegisterPrivateProject` relays here (yaadgaar 1060).
-        self.seen
-            .lock()
-            .unwrap()
-            .register
-            .push(request.into_inner());
+        let timeout = grpc_timeout(&request);
+        {
+            let mut seen = self.seen.lock().unwrap();
+            seen.register_timeouts.push(timeout);
+            seen.register.push(request.into_inner());
+        }
         answer(&self.register, "RegisterProject")
     }
 
@@ -1528,7 +1531,7 @@ async fn a_non_canonical_repo_is_refused_before_the_store() {
         "/a/b",
         "a/b/",
         "A/b",
-        "a/b.git",
+        "a/b.GIT",
         "https://github.com/a/b",
         "a/..",
         "a/",
@@ -1546,6 +1549,55 @@ async fn a_non_canonical_repo_is_refused_before_the_store() {
         assert_eq!(err.code(), Code::InvalidArgument, "{repo:?}: {err:?}");
     }
     assert!(seen.lock().unwrap().register.is_empty());
+}
+
+/// A canonical repo ends in at most one `.git`: the canonical form strips
+/// exactly one, so `owner/docs.git` is canonical output and is relayed.
+#[tokio::test]
+async fn a_repo_ending_in_dot_git_is_canonical_and_relayed() {
+    let path = format!("local/{OWNER_SEG}/a/b.git");
+    let (svc, seen) = a_store_registering(&path).await;
+    svc.register_as(
+        Some(REGISTER_CALLER),
+        Deadline::none(),
+        a_registration(Some(&owner_id()), "a/b.git", ""),
+    )
+    .await
+    .expect("a/b.git is canonical");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.register.len(), 1);
+    assert_eq!(seen.register[0].path, path);
+    assert_eq!(seen.register[0].display_name, "b.git");
+}
+
+/// No deadline from the caller: the store is told the ceiling (ADR-1019).
+#[tokio::test]
+async fn register_without_a_deadline_tells_the_store_the_ceiling() {
+    let (svc, seen) = a_store_registering("unused").await;
+    svc.register_as(
+        Some(REGISTER_CALLER),
+        Deadline::none(),
+        a_registration(Some(&owner_id()), "acme/widgets", ""),
+    )
+    .await
+    .expect("answered");
+    assert_eq!(seen.lock().unwrap().register_timeouts, vec![Some(CEILING)]);
+}
+
+/// A short caller deadline reaches the store, at or below what the caller gave.
+#[tokio::test]
+async fn register_relays_a_short_caller_deadline_to_the_store() {
+    let (svc, seen) = a_store_registering("unused").await;
+    svc.register_as(
+        Some(REGISTER_CALLER),
+        Deadline::after(Duration::from_millis(300)),
+        a_registration(Some(&owner_id()), "acme/widgets", ""),
+    )
+    .await
+    .expect("answered");
+    let told = seen.lock().unwrap().register_timeouts[0].expect("a grpc-timeout");
+    assert!(told <= Duration::from_millis(300), "told {told:?}");
+    assert!(told < CEILING, "told {told:?}");
 }
 
 /// The store's refusals cross with their code AND their message.

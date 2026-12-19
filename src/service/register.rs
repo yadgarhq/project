@@ -60,7 +60,7 @@ impl Project {
             return Err(Status::invalid_argument(
                 "repo must be exactly <owner>/<repo> in canonical form: two non-empty \
                  lowercase segments of [a-z0-9._-], neither `.` nor `..`, with no scheme, \
-                 host, `.git` suffix, or leading or trailing slash",
+                 host, or leading or trailing slash",
             ));
         }
         // EMPTY MEANS THE LAST SEGMENT (the contract). Defaulted here, so the
@@ -191,9 +191,10 @@ fn account_segment(user_id: &str) -> Option<&str> {
 ///
 /// Two segments, each non-empty, neither `.` nor `..`, each drawn from
 /// `project-db`'s segment alphabet (`src/path.rs`, `segment_is_legal`) less
-/// its upper case — canonical is lowercased. No `.git` suffix: canonical
-/// strips one. A scheme, a host, or a leading or trailing slash fails the
-/// segment count or the alphabet. REFUSED, never repaired: a caller sending a
+/// its upper case — canonical is lowercased. A `.git` suffix is allowed:
+/// canonical strips exactly one, so `owner/docs.git` is canonical output. A
+/// scheme, a host, or a leading or trailing slash fails the segment count or
+/// the alphabet. REFUSED, never repaired: a caller sending a
 /// non-canonical value has a canonicalisation bug, and fixing it here would
 /// hide it. The store's own checks (length among them) still run on the path.
 pub(super) fn is_canonical_repo(repo: &str) -> bool {
@@ -202,7 +203,7 @@ pub(super) fn is_canonical_repo(repo: &str) -> bool {
     else {
         return false;
     };
-    is_canonical_segment(owner) && is_canonical_segment(name) && !name.ends_with(".git")
+    is_canonical_segment(owner) && is_canonical_segment(name)
 }
 
 fn is_canonical_segment(segment: &str) -> bool {
