@@ -65,7 +65,7 @@ impl Project {
         let counts = deadline
             .call(self.ceiling, store, |r| db.sync_projects(r))
             .await
-            .map_err(relay_refusal)?
+            .map_err(|e| relay_refusal(e, "sync"))?
             .into_inner();
 
         // EXHAUSTIVE for the same reason as the request.
@@ -188,12 +188,15 @@ pub(super) fn recorded_scope(
 /// A NEW `Status` from the code and the message, not the client-side one
 /// itself: that one carries the store hop's response metadata, which is not
 /// this hop's to forward.
-fn relay_refusal(status: Status) -> Status {
+///
+/// `RegisterPrivateProject` relays through it too (ADR-1767), with `op` naming
+/// which verb the store refused, so the two verbs' log lines stay apart.
+pub(super) fn relay_refusal(status: Status, op: &str) -> Status {
     tracing::warn!(
-        op = "sync",
+        op,
         code = ?status.code(),
         db_message = status.message(),
-        "project-db refused the sync"
+        "project-db refused the write"
     );
     Status::new(status.code(), status.message().to_owned())
 }
