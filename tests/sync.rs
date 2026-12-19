@@ -67,7 +67,7 @@ fn limits() -> ServerLimits {
     .expect("the chart defaults are inside the library's ranges")
 }
 
-use yadgar_project::service::{Project, SEEDER_PRINCIPAL, SYNC_CALLER};
+use yadgar_project::service::{Project, REGISTER_CALLER, SEEDER_PRINCIPAL, SYNC_CALLER};
 
 // ---------------------------------------------------------------------------
 // Fixtures.
@@ -160,6 +160,9 @@ fn a_declaration(user_id: &str) -> pb::ProjectServiceSyncProjectsRequest {
 #[derive(Default)]
 struct Held {
     syncs: Vec<pb::SyncProjectsRequest>,
+    /// The `RegisterProject` requests `RegisterPrivateProject` relayed
+    /// (yaadgaar 1060).
+    registers: Vec<pb::RegisterProjectRequest>,
     /// The `grpc-timeout` each sync arrived with (ADR-1019); `None` is none.
     sync_timeouts: Vec<Option<Duration>>,
     paths: Vec<String>,
@@ -225,9 +228,25 @@ fn never(rpc: &str) -> Status {
 impl ProjectDbService for FakeStore {
     async fn register_project(
         &self,
-        _: Request<pb::RegisterProjectRequest>,
+        request: Request<pb::RegisterProjectRequest>,
     ) -> Result<Response<pb::RegisterProjectResponse>, Status> {
-        Err(never("RegisterProject"))
+        // `RegisterPrivateProject`'s relay (yaadgaar 1060): record it and
+        // answer with the path it asked for.
+        let req = request.into_inner();
+        let meta = common::Meta {
+            project_id: req.path.clone(),
+            owner_user_id: req
+                .scope
+                .as_ref()
+                .map(|s| s.user_id.clone())
+                .unwrap_or_default(),
+            version: 1,
+            ..Default::default()
+        };
+        self.held.lock().unwrap().registers.push(req);
+        Ok(Response::new(pb::RegisterProjectResponse {
+            meta: Some(meta),
+        }))
     }
 
     async fn resolve_project(
@@ -971,4 +990,56 @@ async fn red_adr1019_the_sync_handler_gives_up_with_its_caller() {
         store.held.lock().unwrap().handler_dropped,
         "the store's handler was still running"
     );
+}
+
+// ---------------------------------------------------------------------------
+// RegisterPrivateProject over the wire (yaadgaar 1060, ADR-1767).
+// ---------------------------------------------------------------------------
+
+/// The gateway's leaf reaches the store; every other verifying leaf is
+/// refused PERMISSION_DENIED before it. Only a handshake proves the handler
+/// reads the caller off the certificate the listener verified.
+#[tokio::test]
+async fn only_the_gateway_s_leaf_may_register_a_private_project() {
+    let store = FakeStore::answering(Ok(store_counts()));
+    let pki = Pki::new();
+    let (port, _files) = serve_project(&pki, project_over(&store).await).await;
+    let seg = "0192f3c1-0000-7abc-8def-0123456789ab";
+    let request = || pb::ProjectServiceRegisterPrivateProjectRequest {
+        idempotency: Some(common::Idempotency {
+            key: "idem-wire-register".into(),
+        }),
+        scope: Some(common::Scope {
+            user_id: format!("yadgar:user:{seg}"),
+            ..Default::default()
+        }),
+        repo: "acme/widgets".into(),
+        display_name: String::new(),
+    };
+
+    for name in [SYNC_CALLER, "iam-caller", "task-caller", "project-caller"] {
+        let err = client_as(port, &pki, pki.client(name))
+            .await
+            .register_private_project(request())
+            .await
+            .expect_err(name);
+        assert_eq!(err.code(), Code::PermissionDenied, "{name:?}: {err:?}");
+    }
+    assert!(
+        store.held.lock().unwrap().registers.is_empty(),
+        "a refused leaf reached the store"
+    );
+
+    let registered = client_as(port, &pki, pki.client(REGISTER_CALLER))
+        .await
+        .register_private_project(request())
+        .await
+        .expect("the gateway's leaf is admitted")
+        .into_inner();
+    let path = format!("local/{seg}/acme/widgets");
+    assert_eq!(registered.path, path);
+    assert_eq!(registered.meta.expect("the store's meta").project_id, path);
+    let registers = store.held.lock().unwrap().registers.clone();
+    assert_eq!(registers.len(), 1);
+    assert_eq!(registers[0].path, path);
 }

@@ -1,16 +1,13 @@
 //! `ProjectService`. Business rules here; storage over the `-db` API, never
 //! directly.
 //!
-//! **THREE RPCS, AND THE OTHER FIVE ARE ABSENT FOR STATED REASONS.**
-//! `project.proto` gives them in its own words and they are not restated here:
-//! `RegisterProject`, `RenameProject` and `ArchiveProject` are absent by
-//! decision (ADR-0705, kept by ADR-0936); `GetProject` has no caller; and
-//! `TouchProjects` is a call this tier MAKES rather than a verb it EXPOSES, and
-//! is staged behind `queue`. Adding any of them is a contract change first —
-//! they are on no `ProjectService` at any tag, so there is nothing to
-//! implement.
+//! **FOUR RPCS.** Three mirror a store verb; `RegisterPrivateProject` relays
+//! to the store's `RegisterProject` for private (`local/`) rows only
+//! (ADR-1767). The other store verbs are absent for reasons `project.proto`
+//! gives in its own words, not restated here. Adding any of them is a contract
+//! change first.
 //!
-//! **`SyncProjects` IS THE ONE WRITE VERB, AND THE CALLER CHECK IS THE POLICY.**
+//! **`SyncProjects` IS THE SEEDER'S WRITE VERB, AND THE CALLER CHECK IS THE POLICY.**
 //! Only the seeder may call it (ADR-0936): its verified leaf must name
 //! [`SYNC_CALLER`] and its Scope must carry [`SEEDER_PRINCIPAL`] (ADR-0942).
 //! Everything else about the sync — validation, the transaction, the
@@ -19,6 +16,10 @@
 //! **`ListProjects` CHECKS ITS CALLER TOO (ledger 1643).** The load carries the
 //! owner of every private row, so only the gateway's leaf may call it — see
 //! [`LIST_CALLER`]. `ResolveProject` checks no caller.
+//!
+//! **`RegisterPrivateProject` IS THE GATEWAY'S ONE WRITE VERB (ADR-1767).**
+//! Only the gateway's leaf may call it ([`REGISTER_CALLER`]), and the path is
+//! built here from the attested `scope.user_id` — see `service/register.rs`.
 //!
 //! **THE TIER IS NOT A PROXY, AND `ListProjects` IS WHERE THAT SHOWS.**
 //! `ResolveProject` is a pass-through on the response — the two response
@@ -138,9 +139,11 @@ impl Project {
 }
 
 pub use list::LIST_CALLER;
+pub use register::REGISTER_CALLER;
 pub use sync::{SEEDER_PRINCIPAL, SYNC_CALLER};
 
 mod list;
+mod register;
 mod request_id;
 mod sync;
 
@@ -321,6 +324,44 @@ impl ProjectService for Project {
                 // Every declared row lands in exactly one count, and
                 // `archived` counts the rows the declaration omitted.
                 rows: r.inserted + r.updated + r.archived + r.reactivated + r.unchanged,
+                ..Default::default()
+            },
+            status_name,
+        )
+        .await
+        .map(Response::new)
+    }
+
+    /// THE GATEWAY'S ONE WRITE VERB (ADR-1767): admit the gateway's leaf,
+    /// build `local/<seg>/<owner>/<repo>` from the attested `scope.user_id`,
+    /// and relay to `ProjectDbService.RegisterProject`. See
+    /// [`Project::register_as`].
+    async fn register_private_project(
+        &self,
+        request: Request<pb::ProjectServiceRegisterPrivateProjectRequest>,
+    ) -> Result<Response<pb::ProjectServiceRegisterPrivateProjectResponse>, Status> {
+        // READ BEFORE THE REQUEST IS CONSUMED, as `sync_projects` reads them.
+        let caller = caller_common_name(&request);
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+        let call = Call::start(
+            "project",
+            "RegisterPrivateProject",
+            Kind::Write,
+            // THE CLAIMED SCOPE ONLY WHEN THE CALLER AND THE PRINCIPAL PASS,
+            // as on `SyncProjects` (yaadgaar 204).
+            register::recorded_scope(caller.as_deref(), req.scope.as_ref()),
+        );
+
+        call.run(
+            async move { self.register_as(caller.as_deref(), deadline, req).await },
+            |r| Outcome {
+                status: "OK",
+                // THE PATH ONLY: `meta` carries `owner_user_id`.
+                payload: register::register_payload(r),
+                encoded_bytes: Some(prost::Message::encoded_len(r) as u64),
+                class: Class::Envelope,
+                rows: 1,
                 ..Default::default()
             },
             status_name,
