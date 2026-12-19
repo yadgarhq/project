@@ -77,7 +77,7 @@ tokio = { version = "1", features = [
 # carries `service = "project"`. The FACADE only, and a dev-dependency now — the
 # binary installs the exporter and `yadgar-lifecycle` owns the gauge.
 metrics = "0.24"
-metrics-util = { version = "0.20", features = ["debugging"] }
+metrics-util = { version = "0.21", features = ["debugging"] }
 serde_json = "1"
 # `tests/service.rs` serves a scripted ProjectDbService on loopback and points
 # the real handlers at it, so the codec, the trailers and the Status round-trip are
