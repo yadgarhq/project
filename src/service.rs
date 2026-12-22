@@ -1,11 +1,11 @@
 //! `ProjectService`. Business rules here; storage over the `-db` API, never
 //! directly.
 //!
-//! **FOUR RPCS.** Three mirror a store verb; `RegisterPrivateProject` relays
-//! to the store's `RegisterProject` for private (`local/`) rows only
-//! (ADR-1767). The other store verbs are absent for reasons `project.proto`
-//! gives in its own words, not restated here. Adding any of them is a contract
-//! change first.
+//! **EIGHT RPCS (proto v2.0.0).** `ListProjects`, `ResolveProject` and
+//! `SyncProjects` mirror a store verb. `CreateProject`, `RenameProject`,
+//! `ArchiveProject` and `UnarchiveProject` relay to the store's owned-row verbs
+//! (ADR-1784, ADR-1785; `service/create.rs`). `RegisterPrivateProject`
+//! (ADR-1767) is retired and answers `UNIMPLEMENTED` naming `CreateProject`.
 //!
 //! **`SyncProjects` IS THE SEEDER'S WRITE VERB, AND THE CALLER CHECK IS THE POLICY.**
 //! Only the seeder may call it (ADR-0936): its verified leaf must name
@@ -14,12 +14,13 @@
 //! mass-archive guard — belongs to the store, and this tier relays it.
 //!
 //! **`ListProjects` CHECKS ITS CALLER TOO (ledger 1643).** The load carries the
-//! owner of every private row, so only the gateway's leaf may call it — see
-//! [`LIST_CALLER`]. `ResolveProject` checks no caller.
+//! owner of every owned row, so only the gateway's leaf may call it — see
+//! [`LIST_CALLER`]. `ResolveProject` checks the caller only when it names a
+//! `user_id` (ADR-1781): then only [`GATEWAY_CALLER`] may ask.
 //!
-//! **`RegisterPrivateProject` IS THE GATEWAY'S ONE WRITE VERB (ADR-1767).**
-//! Only the gateway's leaf may call it ([`REGISTER_CALLER`]), and the path is
-//! built here from the attested `scope.user_id` — see `service/register.rs`.
+//! **THE OWNED-ROW VERBS ARE THE GATEWAY'S (ADR-1784).** Only the gateway's
+//! leaf may call them ([`GATEWAY_CALLER`]), and the attested `Scope` is relayed
+//! unchanged — see `service/create.rs`.
 //!
 //! **THE TIER IS NOT A PROXY, AND `ListProjects` IS WHERE THAT SHOWS.**
 //! `ResolveProject` is a pass-through on the response — the two response
@@ -138,12 +139,106 @@ impl Project {
     }
 }
 
+impl Project {
+    /// THE RESOLVE, for a caller whose identity has already been read.
+    ///
+    /// **PER CALLER (ADR-1781).** A non-empty `user_id` asks for that user's
+    /// own rows as well as the org rows, so only the gateway, which attests
+    /// the user, may send one: any other caller is `PERMISSION_DENIED` before
+    /// the store, and another user's projects stay undisclosed. An empty
+    /// `user_id` is the org-only resolve any caller may ask.
+    pub async fn resolve_as(
+        &self,
+        caller: Option<&str>,
+        request: Request<pb::ProjectServiceResolveProjectRequest>,
+    ) -> Result<Response<pb::ProjectServiceResolveProjectResponse>, Status> {
+        // Started FIRST, so `observe-coverage` credits the delegating handler,
+        // as on `list_as`.
+        let call = Call::start(
+            "project",
+            "ResolveProject",
+            Kind::Read,
+            tel_scope_joined(None, request_id_of(&request)),
+        );
+        let request_id = request_id_of(&request);
+        // READ BEFORE THE REQUEST IS CONSUMED, as the request id is (ADR-1019).
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+
+        call.run(
+            async move {
+                // INSIDE the observed call, so a refusal is recorded (D67),
+                // and BEFORE the relay, so a refused call never reaches the
+                // store.
+                let scope = if req.user_id.is_empty() {
+                    // NO `Scope`: the org-only resolve, and `project-db`'s
+                    // reads accept its absence (ledger 762).
+                    None
+                } else {
+                    create::admit("ResolveProject for a user_id", caller)?;
+                    // THE ATTESTED USER ALONE, as the gateway sent it.
+                    Some(Scope {
+                        user_id: req.user_id,
+                        ..Default::default()
+                    })
+                };
+                let store = carrying(
+                    pb::ResolveProjectRequest {
+                        scope,
+                        candidate_path: req.candidate_path,
+                    },
+                    &request_id,
+                );
+                let mut db = self.db.clone();
+                let resolved = deadline
+                    .call(self.ceiling, store, |r| db.resolve_project(r))
+                    .await
+                    .map_err(|e| passthrough(e, "resolve"))?
+                    .into_inner();
+
+                // FIELD FOR FIELD. The two messages are separate types only
+                // because buf refuses to let two rpcs share a response type, so
+                // anything changed here would be this tier inventing an answer
+                // the store did not give.
+                Ok(pb::ProjectServiceResolveProjectResponse {
+                    resolved_path: resolved.resolved_path,
+                    exact: resolved.exact,
+                    via_alias: resolved.via_alias,
+                    status: resolved.status,
+                    // Crosses unchanged, including empty. `source_repo` is a
+                    // bare proto3 `string`, so an unpopulated value arrives as
+                    // `""`, not absent, and `""` means the resolved row is
+                    // PRIVATE-class or predates the column — a legitimate
+                    // answer, not a gap this tier should paper over. The
+                    // gateway is the consumer and decides what an empty value
+                    // means; do not substitute `resolved.resolved_path` or any
+                    // other value here.
+                    source_repo: resolved.source_repo,
+                    // The project URN the gateway stamps (ADR-1781).
+                    id: resolved.id,
+                })
+            },
+            |r| Outcome {
+                status: "OK",
+                payload: format!("{r:?}"),
+                encoded_bytes: Some(prost::Message::encoded_len(r) as u64),
+                class: Class::Envelope,
+                rows: 1,
+                ..Default::default()
+            },
+            status_name,
+        )
+        .await
+        .map(Response::new)
+    }
+}
+
+pub use create::GATEWAY_CALLER;
 pub use list::LIST_CALLER;
-pub use register::REGISTER_CALLER;
 pub use sync::{SEEDER_PRINCIPAL, SYNC_CALLER};
 
+mod create;
 mod list;
-mod register;
 mod request_id;
 mod sync;
 
@@ -229,67 +324,10 @@ impl ProjectService for Project {
         &self,
         request: Request<pb::ProjectServiceResolveProjectRequest>,
     ) -> Result<Response<pb::ProjectServiceResolveProjectResponse>, Status> {
-        let request_id = request_id_of(&request);
-        // READ BEFORE THE REQUEST IS CONSUMED, as the request id is (ADR-1019).
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            "project",
-            "ResolveProject",
-            Kind::Read,
-            tel_scope_joined(None, request_id.clone()),
-        );
-
-        call.run(
-            async move {
-                let store = carrying(
-                    pb::ResolveProjectRequest {
-                        // NO `Scope`: this tier holds none on this rpc, and
-                        // `project-db`'s reads accept its absence (ledger 762).
-                        scope: None,
-                        candidate_path: req.candidate_path,
-                    },
-                    &request_id,
-                );
-                let mut db = self.db.clone();
-                let resolved = deadline
-                    .call(self.ceiling, store, |r| db.resolve_project(r))
-                    .await
-                    .map_err(|e| passthrough(e, "resolve"))?
-                    .into_inner();
-
-                // FIELD FOR FIELD. The two messages are separate types only
-                // because buf refuses to let two rpcs share a response type, so
-                // anything changed here would be this tier inventing an answer
-                // the store did not give.
-                Ok(pb::ProjectServiceResolveProjectResponse {
-                    resolved_path: resolved.resolved_path,
-                    exact: resolved.exact,
-                    via_alias: resolved.via_alias,
-                    status: resolved.status,
-                    // Crosses unchanged, including empty. `source_repo` is a
-                    // bare proto3 `string`, so an unpopulated value arrives as
-                    // `""`, not absent, and `""` means the resolved row is
-                    // PRIVATE-class or predates the column — a legitimate
-                    // answer, not a gap this tier should paper over. The
-                    // gateway is the consumer and decides what an empty value
-                    // means; do not substitute `resolved.resolved_path` or any
-                    // other value here.
-                    source_repo: resolved.source_repo,
-                })
-            },
-            |r| Outcome {
-                status: "OK",
-                payload: format!("{r:?}"),
-                encoded_bytes: Some(prost::Message::encoded_len(r) as u64),
-                class: Class::Envelope,
-                rows: 1,
-                ..Default::default()
-            },
-            status_name,
-        )
-        .await
-        .map(Response::new)
+        // READ BEFORE THE REQUEST IS CONSUMED: the peer chain lives on the
+        // request's extensions.
+        let caller = caller_common_name(&request);
+        self.resolve_as(caller.as_deref(), request).await
     }
 
     /// THE SEEDER'S ONE WRITE VERB (ADR-0936): authorise, then relay the whole
@@ -332,33 +370,27 @@ impl ProjectService for Project {
         .map(Response::new)
     }
 
-    /// THE GATEWAY'S ONE WRITE VERB (ADR-1767): admit the gateway's leaf,
-    /// build `local/<seg>/<owner>/<repo>` from the attested `scope.user_id`,
-    /// and relay to `ProjectDbService.RegisterProject`. See
-    /// [`Project::register_as`].
+    /// DEPRECATED (ADR-1784): answers `UNIMPLEMENTED` naming `CreateProject`,
+    /// for every caller, and reaches no store. Still recorded (D67).
     async fn register_private_project(
         &self,
         request: Request<pb::ProjectServiceRegisterPrivateProjectRequest>,
     ) -> Result<Response<pb::ProjectServiceRegisterPrivateProjectResponse>, Status> {
-        // READ BEFORE THE REQUEST IS CONSUMED, as `sync_projects` reads them.
-        let caller = caller_common_name(&request);
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
         let call = Call::start(
             "project",
             "RegisterPrivateProject",
             Kind::Write,
-            // THE CLAIMED SCOPE ONLY WHEN THE CALLER AND THE PRINCIPAL PASS,
-            // as on `SyncProjects` (yaadgaar 204).
-            register::recorded_scope(caller.as_deref(), req.scope.as_ref()),
+            tel_scope_joined(None, request_id_of(&request)),
         );
-
         call.run(
-            async move { self.register_as(caller.as_deref(), deadline, req).await },
+            async {
+                Err::<pb::ProjectServiceRegisterPrivateProjectResponse, _>(Status::unimplemented(
+                    "RegisterPrivateProject is retired (ADR-1784): use CreateProject",
+                ))
+            },
             |r| Outcome {
                 status: "OK",
-                // THE PATH ONLY: `meta` carries `owner_user_id`.
-                payload: register::register_payload(r),
+                payload: r.path.clone(),
                 encoded_bytes: Some(prost::Message::encoded_len(r) as u64),
                 class: Class::Envelope,
                 rows: 1,
@@ -368,6 +400,38 @@ impl ProjectService for Project {
         )
         .await
         .map(Response::new)
+    }
+
+    async fn create_project(
+        &self,
+        request: Request<pb::ProjectServiceCreateProjectRequest>,
+    ) -> Result<Response<pb::ProjectServiceCreateProjectResponse>, Status> {
+        let caller = caller_common_name(&request);
+        self.create_as(caller.as_deref(), request).await
+    }
+
+    async fn rename_project(
+        &self,
+        request: Request<pb::ProjectServiceRenameProjectRequest>,
+    ) -> Result<Response<pb::ProjectServiceRenameProjectResponse>, Status> {
+        let caller = caller_common_name(&request);
+        self.rename_as(caller.as_deref(), request).await
+    }
+
+    async fn archive_project(
+        &self,
+        request: Request<pb::ProjectServiceArchiveProjectRequest>,
+    ) -> Result<Response<pb::ProjectServiceArchiveProjectResponse>, Status> {
+        let caller = caller_common_name(&request);
+        self.archive_as(caller.as_deref(), request).await
+    }
+
+    async fn unarchive_project(
+        &self,
+        request: Request<pb::ProjectServiceUnarchiveProjectRequest>,
+    ) -> Result<Response<pb::ProjectServiceUnarchiveProjectResponse>, Status> {
+        let caller = caller_common_name(&request);
+        self.unarchive_as(caller.as_deref(), request).await
     }
 }
 

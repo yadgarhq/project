@@ -28,14 +28,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tonic::{Code, Request, Response, Status};
-use yadgar_dial::Deadline;
 use yadgar_project::pb::yadgar::common::v1 as common;
 use yadgar_project::pb::yadgar::project::v1 as pb;
 use yadgar_project::pb::yadgar::project::v1::project_db_service_server::{
     ProjectDbService, ProjectDbServiceServer,
 };
 use yadgar_project::pb::yadgar::project::v1::project_service_server::ProjectService;
-use yadgar_project::service::{Project, LIST_CALLER, REGISTER_CALLER};
+use yadgar_project::service::{Project, GATEWAY_CALLER, LIST_CALLER};
 
 // ---------------------------------------------------------------------------
 // Fixtures the implementation could not have chosen for itself.
@@ -85,6 +84,7 @@ fn a_stored_project(path: &str, status: pb::ProjectStatus) -> pb::Project {
         }),
         aliases: vec!["acme/the-former-path".into()],
         grants: Vec::new(),
+        kind: pb::ProjectKind::Private as i32,
     }
 }
 
@@ -102,8 +102,6 @@ type Canned<T> = Result<T, (Code, &'static str)>;
 struct Recorded {
     list: Vec<pb::ListProjectsRequest>,
     resolve: Vec<pb::ResolveProjectRequest>,
-    /// Every `RegisterProject` the tier relayed (yaadgaar 1060).
-    register: Vec<pb::RegisterProjectRequest>,
     /// The `x-yadgar-request-id` each `ListProjects` arrived with, read through
     /// `to_str()` as `project-db` reads it. `None` is no header at all.
     list_request_ids: Vec<Option<String>>,
@@ -114,8 +112,6 @@ struct Recorded {
     resolve_timeouts: Vec<Option<Duration>>,
     /// The same, for each `ListProjects`.
     list_timeouts: Vec<Option<Duration>>,
-    /// The same, for each `RegisterProject`.
-    register_timeouts: Vec<Option<Duration>>,
 }
 
 /// The `grpc-timeout` a store call arrived with, as a `Duration`: the value the
@@ -164,8 +160,6 @@ fn request_id_header<T>(request: &Request<T>) -> Option<String> {
 struct MockDb {
     list: Option<Canned<pb::ListProjectsResponse>>,
     resolve: Option<Canned<pb::ResolveProjectResponse>>,
-    /// `RegisterPrivateProject`'s relay target (yaadgaar 1060).
-    register: Option<Canned<pb::RegisterProjectResponse>>,
     /// Never answers `ResolveProject` and `ListProjects`; `handler_dropped` is
     /// set when the server drops the handler.
     hang: bool,
@@ -185,25 +179,21 @@ fn answer<T: Clone>(canned: &Option<Canned<T>>, rpc: &str) -> Result<Response<T>
     }
 }
 
-/// The verbs these cases never reach answer `UNIMPLEMENTED` here, which is
-/// also what `project-db` answers for two of them. A handler that grew one of
-/// them would fail rather than reach a stub that pretends. `RegisterProject`
-/// is reached now (`RegisterPrivateProject`, yaadgaar 1060) and answers its
-/// scripted outcome, or `UNIMPLEMENTED` when a case scripted none.
+/// The verbs these cases never reach answer `UNIMPLEMENTED` here. A read
+/// handler that grew one of them would fail rather than reach a stub that
+/// pretends.
 #[tonic::async_trait]
 impl ProjectDbService for MockDb {
+    // The write relays (`CreateProject`, `RenameProject`, `ArchiveProject`,
+    // `UnarchiveProject`) are pinned in `tests/create.rs` against a store of
+    // their own; no read handler reaches them.
     async fn register_project(
         &self,
-        request: Request<pb::RegisterProjectRequest>,
+        _request: Request<pb::RegisterProjectRequest>,
     ) -> Result<Response<pb::RegisterProjectResponse>, Status> {
-        // `RegisterPrivateProject` relays here (yaadgaar 1060).
-        let timeout = grpc_timeout(&request);
-        {
-            let mut seen = self.seen.lock().unwrap();
-            seen.register_timeouts.push(timeout);
-            seen.register.push(request.into_inner());
-        }
-        answer(&self.register, "RegisterProject")
+        Err(Status::unimplemented(
+            "no read handler may call RegisterProject",
+        ))
     }
 
     async fn resolve_project(
@@ -275,6 +265,15 @@ impl ProjectDbService for MockDb {
     ) -> Result<Response<pb::ArchiveProjectResponse>, Status> {
         Err(Status::unimplemented(
             "the tier must never call ArchiveProject",
+        ))
+    }
+
+    async fn unarchive_project(
+        &self,
+        _request: Request<pb::UnarchiveProjectRequest>,
+    ) -> Result<Response<pb::UnarchiveProjectResponse>, Status> {
+        Err(Status::unimplemented(
+            "no read handler may call UnarchiveProject",
         ))
     }
     // `tests/sync.rs` owns the sync relay and serves its own store; no handler
@@ -356,11 +355,11 @@ async fn list_returning(
 // ListProjects — the three obligations project.proto states on the response.
 // ---------------------------------------------------------------------------
 
-/// The mapping. `Project` carries six fields and `RegisteredPath` carries three:
-/// a tier that forwarded the store's message wholesale would put `meta`,
+/// The mapping. `RegisteredPath` carries a chosen subset of `Project`: a tier
+/// that forwarded the store's message wholesale would put `meta`,
 /// `display_name` and `last_seen_at` on the wire to every caller.
 #[tokio::test]
-async fn a_stored_row_becomes_a_registered_path_carrying_three_fields() {
+async fn a_stored_row_becomes_a_registered_path_carrying_its_resolution_fields() {
     let (got, _) = list_returning(pb::ListProjectsResponse {
         projects: vec![a_stored_project("acme/widgets", pb::ProjectStatus::Active)],
         next_page_token: String::new(),
@@ -820,6 +819,7 @@ async fn resolve_returning(
     let got = svc
         .resolve_project(Request::new(pb::ProjectServiceResolveProjectRequest {
             candidate_path: CALLER_CANDIDATE.into(),
+            user_id: String::new(),
         }))
         .await
         .expect("the store answered, so the call must")
@@ -838,6 +838,7 @@ async fn every_field_of_a_resolution_reaches_the_caller() {
         via_alias: true,
         status: pb::ProjectStatus::Archived as i32,
         source_repo: STORE_SOURCE_REPO.into(),
+        id: String::new(),
     })
     .await;
 
@@ -867,6 +868,7 @@ async fn an_absent_source_repo_crosses_the_relay_as_empty() {
         via_alias: false,
         status: pb::ProjectStatus::Active as i32,
         source_repo: String::new(),
+        id: String::new(),
     })
     .await;
 
@@ -885,6 +887,7 @@ async fn an_inexact_resolution_is_not_an_error() {
         via_alias: false,
         status: pb::ProjectStatus::Active as i32,
         source_repo: String::new(),
+        id: String::new(),
     })
     .await;
 
@@ -927,6 +930,7 @@ async fn neither_store_read_carries_a_scope() {
     svc.resolve_project(with_request_id(
         pb::ProjectServiceResolveProjectRequest {
             candidate_path: CALLER_CANDIDATE.into(),
+            user_id: String::new(),
         },
         GATEWAY_REQUEST_ID,
     ))
@@ -954,6 +958,7 @@ async fn resolve_failing_with(code: Code, detail: &'static str) -> Status {
 
     svc.resolve_project(Request::new(pb::ProjectServiceResolveProjectRequest {
         candidate_path: CALLER_CANDIDATE.into(),
+        user_id: String::new(),
     }))
     .await
     .expect_err("the store failed, so the call must")
@@ -1143,6 +1148,7 @@ async fn resolve_records_and_forwards_the_callers_request_id() {
     let record = the_call_record(svc.resolve_project(with_request_id(
         pb::ProjectServiceResolveProjectRequest {
             candidate_path: CALLER_CANDIDATE.into(),
+            user_id: String::new(),
         },
         GATEWAY_REQUEST_ID,
     )))
@@ -1169,6 +1175,7 @@ async fn an_over_long_request_id_is_capped_on_the_record_and_on_the_wire() {
     let record = the_call_record(svc.resolve_project(with_request_id(
         pb::ProjectServiceResolveProjectRequest {
             candidate_path: CALLER_CANDIDATE.into(),
+            user_id: String::new(),
         },
         &long,
     )))
@@ -1193,6 +1200,7 @@ async fn an_absent_request_id_records_empty_and_forwards_nothing() {
     let resolve = the_call_record(svc.resolve_project(Request::new(
         pb::ProjectServiceResolveProjectRequest {
             candidate_path: CALLER_CANDIDATE.into(),
+            user_id: String::new(),
         },
     )))
     .await;
@@ -1224,6 +1232,7 @@ async fn red_adr1019_resolve_gives_up_with_its_caller() {
 
     let mut request = Request::new(pb::ProjectServiceResolveProjectRequest {
         candidate_path: CALLER_CANDIDATE.into(),
+        user_id: String::new(),
     });
     request.set_timeout(Duration::from_millis(300));
     let started = Instant::now();
@@ -1295,6 +1304,7 @@ async fn red_adr1019_without_a_deadline_the_store_is_told_the_ceiling() {
 
     let mut resolve = Request::new(pb::ProjectServiceResolveProjectRequest {
         candidate_path: CALLER_CANDIDATE.into(),
+        user_id: String::new(),
     });
     resolve
         .metadata_mut()
@@ -1328,6 +1338,7 @@ async fn red_adr1019_a_long_caller_deadline_is_capped_at_the_ceiling() {
     .await;
     let mut request = Request::new(pb::ProjectServiceResolveProjectRequest {
         candidate_path: CALLER_CANDIDATE.into(),
+        user_id: String::new(),
     });
     request.set_timeout(Duration::from_secs(120));
     svc.resolve_project(request).await.expect("answered");
@@ -1335,330 +1346,132 @@ async fn red_adr1019_a_long_caller_deadline_is_capped_at_the_ceiling() {
 }
 
 // ---------------------------------------------------------------------------
-// RegisterPrivateProject — the gateway's one write verb (yaadgaar 1060,
-// ADR-1767). The wire half, a real leaf through the real listener, is in
-// `tests/sync.rs`.
+// Ids on the load and the per-caller resolve (yaadgaar 1076, ADR-1781).
 // ---------------------------------------------------------------------------
 
-/// The caller's account segment: a real uuidv7, as `iam-db` mints one.
-const OWNER_SEG: &str = "0192f3c1-0000-7abc-8def-0123456789ab";
+/// The project URN the store assigned. Not a value the tier could derive from
+/// a path, so a handler that invented one is caught.
+const STORE_ID: &str = "yadgar:project:0192f3c1-assigned-by-the-store";
 
-fn owner_id() -> String {
-    format!("yadgar:user:{OWNER_SEG}")
+/// The attested caller the gateway copies into `user_id`.
+const ATTESTED_USER: &str = "yadgar:user:0192f3c1-0000-7abc-8def-0123456789ab";
+
+/// `RegisteredPath.id`, `.kind` and `.version` (proto v2.0.0) are relayed from
+/// `Project.meta.id`, `Project.kind` and `Project.meta.version`: the gateway
+/// stamps the id and sends the version as `expect_version`.
+///
+/// **THE MUTATIONS THAT RED IT:** leave any of the three at its default.
+#[tokio::test]
+async fn the_load_relays_each_row_s_id_kind_and_version() {
+    let mut owned = a_stored_project("acme/widgets", pb::ProjectStatus::Active);
+    owned.meta = Some(common::Meta {
+        id: "yadgar:project:x".into(),
+        version: 5,
+        ..Default::default()
+    });
+    owned.kind = pb::ProjectKind::Private as i32;
+    let mut local = a_stored_project("local/notes", pb::ProjectStatus::Archived);
+    local.kind = pb::ProjectKind::Local as i32;
+    let (got, _) = list_returning(pb::ListProjectsResponse {
+        projects: vec![owned, local],
+        next_page_token: String::new(),
+    })
+    .await;
+
+    assert_eq!(got.paths.len(), 2);
+    assert_eq!(got.paths[0].id, "yadgar:project:x");
+    assert_eq!(got.paths[0].kind, pb::ProjectKind::Private as i32);
+    assert_eq!(got.paths[0].version, 5);
+    assert_eq!(got.paths[1].id, STORE_ID);
+    assert_eq!(got.paths[1].kind, pb::ProjectKind::Local as i32);
+    assert_eq!(got.paths[1].version, 41);
 }
 
-/// The key the gateway relays; the tier must carry it unchanged.
-const REGISTER_KEY: &str = "idem-the-gateway-minted-4711";
+/// `ProjectServiceResolveProjectResponse.id` is relayed from the store's
+/// `ResolveProjectResponse.id` (ADR-0676): the value the gateway stamps.
+#[tokio::test]
+async fn the_resolved_row_s_id_reaches_the_caller() {
+    let (got, _) = resolve_returning(pb::ResolveProjectResponse {
+        resolved_path: STORE_RESOLVED.into(),
+        exact: true,
+        via_alias: false,
+        status: pb::ProjectStatus::Active as i32,
+        source_repo: String::new(),
+        id: STORE_ID.into(),
+    })
+    .await;
+    assert_eq!(got.id, STORE_ID);
+}
 
-fn register_scope(user_id: &str) -> common::Scope {
-    common::Scope {
+fn a_resolve_for(user_id: &str) -> Request<pb::ProjectServiceResolveProjectRequest> {
+    Request::new(pb::ProjectServiceResolveProjectRequest {
+        candidate_path: CALLER_CANDIDATE.into(),
         user_id: user_id.into(),
-        project_id: "the-attested-project-id".into(),
-        request_id: "gw-request-0192f3c1-register".into(),
-        instance_id: "the-attested-instance".into(),
-        ..Default::default()
-    }
+    })
 }
 
-fn a_registration(
-    user_id: Option<&str>,
-    repo: &str,
-    display_name: &str,
-) -> pb::ProjectServiceRegisterPrivateProjectRequest {
-    pb::ProjectServiceRegisterPrivateProjectRequest {
-        idempotency: Some(common::Idempotency {
-            key: REGISTER_KEY.into(),
-        }),
-        scope: user_id.map(register_scope),
-        repo: repo.into(),
-        display_name: display_name.into(),
-    }
-}
-
-/// The store's answer: values the handler could not invent.
-fn stored_meta(path: &str) -> common::Meta {
-    common::Meta {
-        id: "yadgar:project:0192f3c1-minted-by-the-store".into(),
-        version: 17,
-        project_id: path.into(),
-        owner_user_id: owner_id(),
-        created_by: owner_id(),
-        updated_by: owner_id(),
-        ..Default::default()
-    }
-}
-
-async fn a_store_registering(path: &str) -> (Project, Arc<Mutex<Recorded>>) {
-    wire(MockDb {
-        register: Some(Ok(pb::RegisterProjectResponse {
-            meta: Some(stored_meta(path)),
+fn a_store_resolving() -> MockDb {
+    MockDb {
+        resolve: Some(Ok(pb::ResolveProjectResponse {
+            resolved_path: STORE_RESOLVED.into(),
+            exact: true,
+            id: STORE_ID.into(),
+            ..Default::default()
         })),
         ..Default::default()
-    })
-    .await
+    }
 }
 
-/// The relay, field for field: the path built from the attested id, the same
-/// Scope, the same key, the display name defaulted to the repo's last
-/// segment, and an empty `source_repo`. The store's Meta comes back whole,
-/// and `path` beside it.
+/// Per-caller resolution (ADR-1781): the gateway's attested `user_id` reaches
+/// the store as `scope.user_id`, so the candidate set holds that user's own
+/// rows.
 #[tokio::test]
-async fn the_gateway_registers_a_private_path_built_from_its_attested_user() {
-    let path = format!("local/{OWNER_SEG}/acme/widgets");
-    let (svc, seen) = a_store_registering(&path).await;
-
-    let resp = svc
-        .register_as(
-            Some(REGISTER_CALLER),
-            Deadline::none(),
-            a_registration(Some(&owner_id()), "acme/widgets", ""),
-        )
+async fn the_gateway_s_attested_user_reaches_the_store_as_the_scope() {
+    let (svc, seen) = wire(a_store_resolving()).await;
+    svc.resolve_as(Some(GATEWAY_CALLER), a_resolve_for(ATTESTED_USER))
         .await
-        .expect("the gateway's caller with a canonical user is admitted");
-
-    assert_eq!(
-        seen.lock().unwrap().register,
-        vec![pb::RegisterProjectRequest {
-            idempotency: Some(common::Idempotency {
-                key: REGISTER_KEY.into(),
-            }),
-            scope: Some(register_scope(&owner_id())),
-            path: path.clone(),
-            display_name: "widgets".into(),
-            source_repo: String::new(),
-        }]
-    );
-    assert_eq!(
-        resp,
-        pb::ProjectServiceRegisterPrivateProjectResponse {
-            meta: Some(stored_meta(&path)),
-            path,
-        }
-    );
-}
-
-#[tokio::test]
-async fn an_explicit_display_name_passes_through() {
-    let path = format!("local/{OWNER_SEG}/acme/widgets");
-    let (svc, seen) = a_store_registering(&path).await;
-
-    svc.register_as(
-        Some(REGISTER_CALLER),
-        Deadline::none(),
-        a_registration(Some(&owner_id()), "acme/widgets", "The Widgets, Named"),
-    )
-    .await
-    .expect("admitted");
-
+        .expect("the gateway may resolve for a user");
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.register.len(), 1);
-    assert_eq!(seen.register[0].display_name, "The Widgets, Named");
+    assert_eq!(seen.resolve.len(), 1);
+    let scope = seen.resolve[0].scope.as_ref().expect("a Scope");
+    assert_eq!(scope.user_id, ATTESTED_USER);
+    assert_eq!(seen.resolve[0].candidate_path, CALLER_CANDIDATE);
 }
 
-/// EXACT. Every near-miss of the gateway's name, and no name at all, is a
-/// wiring refusal that never reaches the store — and never reads as a
-/// membership fact.
+/// `ResolveProjectRequest.user_id`: CALLABLE BY THE GATEWAY ONLY when
+/// non-empty. Any other caller is PERMISSION_DENIED before the store, so
+/// another user's projects stay undisclosed.
 #[tokio::test]
-async fn a_caller_other_than_the_gateway_may_not_register() {
-    let (svc, seen) = a_store_registering("unused").await;
-
+async fn only_the_gateway_may_resolve_for_a_user() {
+    let (svc, seen) = wire(a_store_resolving()).await;
     for caller in [
-        Some("Gateway-caller"),
-        Some("gateway-caller "),
-        Some("project-caller"),
-        Some("seeder-caller"),
         None,
+        Some("seeder-caller"),
+        Some("task-caller"),
+        Some("project-caller"),
+        Some("Gateway-Caller"),
+        Some("gateway-caller "),
     ] {
         let err = svc
-            .register_as(
-                caller,
-                Deadline::none(),
-                a_registration(Some(&owner_id()), "acme/widgets", ""),
-            )
+            .resolve_as(caller, a_resolve_for(ATTESTED_USER))
             .await
-            .expect_err("only the gateway may register");
+            .expect_err("only the gateway may name a user");
         assert_eq!(err.code(), Code::PermissionDenied, "{caller:?}: {err:?}");
-        assert!(err.message().contains("wiring"), "{}", err.message());
-        assert!(!err.message().contains("member"), "{}", err.message());
     }
-    assert!(seen.lock().unwrap().register.is_empty());
+    assert!(seen.lock().unwrap().resolve.is_empty());
 }
 
-/// The CALLER is checked first: a wrong caller with every other field wrong
-/// too is a PERMISSION_DENIED, not an INVALID_ARGUMENT.
+/// Without a `user_id` the resolve is the boot load's, org rows only, and any
+/// caller may still ask it: no Scope is sent.
 #[tokio::test]
-async fn the_caller_is_checked_before_the_principal_and_the_repo() {
-    let (svc, seen) = a_store_registering("unused").await;
-    let err = svc
-        .register_as(
-            Some("seeder-caller"),
-            Deadline::none(),
-            a_registration(Some("yadgar:system:seeder"), "A/b.git", ""),
-        )
-        .await
-        .expect_err("refused");
-    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
-    assert!(seen.lock().unwrap().register.is_empty());
-}
-
-#[tokio::test]
-async fn a_non_canonical_user_id_is_refused_before_the_store() {
-    let (svc, seen) = a_store_registering("unused").await;
-    let upper = owner_id().to_uppercase();
-    let v4 = "yadgar:user:0192f3c1-0000-4abc-8def-0123456789ab";
-
-    for user in [None, Some("yadgar:system:seeder"), Some(&upper), Some(v4)] {
-        let err = svc
-            .register_as(
-                Some(REGISTER_CALLER),
-                Deadline::none(),
-                a_registration(user, "acme/widgets", ""),
-            )
+async fn a_resolve_without_a_user_sends_no_scope_from_any_caller() {
+    let (svc, seen) = wire(a_store_resolving()).await;
+    for caller in [None, Some("task-caller"), Some(GATEWAY_CALLER)] {
+        svc.resolve_as(caller, a_resolve_for(""))
             .await
-            .expect_err("not a canonical user");
-        assert_eq!(err.code(), Code::InvalidArgument, "{user:?}: {err:?}");
+            .expect("an org-only resolve is open");
     }
-    assert!(seen.lock().unwrap().register.is_empty());
-}
-
-#[tokio::test]
-async fn a_non_canonical_repo_is_refused_before_the_store() {
-    let (svc, seen) = a_store_registering("unused").await;
-
-    for repo in [
-        "a",
-        "a/b/c",
-        "/a/b",
-        "a/b/",
-        "A/b",
-        "a/b.GIT",
-        "https://github.com/a/b",
-        "a/..",
-        "a/",
-        "",
-        " ",
-    ] {
-        let err = svc
-            .register_as(
-                Some(REGISTER_CALLER),
-                Deadline::none(),
-                a_registration(Some(&owner_id()), repo, ""),
-            )
-            .await
-            .expect_err("not a canonical repo");
-        assert_eq!(err.code(), Code::InvalidArgument, "{repo:?}: {err:?}");
-    }
-    assert!(seen.lock().unwrap().register.is_empty());
-}
-
-/// A canonical repo ends in at most one `.git`: the canonical form strips
-/// exactly one, so `owner/docs.git` is canonical output and is relayed.
-#[tokio::test]
-async fn a_repo_ending_in_dot_git_is_canonical_and_relayed() {
-    let path = format!("local/{OWNER_SEG}/a/b.git");
-    let (svc, seen) = a_store_registering(&path).await;
-    svc.register_as(
-        Some(REGISTER_CALLER),
-        Deadline::none(),
-        a_registration(Some(&owner_id()), "a/b.git", ""),
-    )
-    .await
-    .expect("a/b.git is canonical");
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.register.len(), 1);
-    assert_eq!(seen.register[0].path, path);
-    assert_eq!(seen.register[0].display_name, "b.git");
-}
-
-/// No deadline from the caller: the store is told the ceiling (ADR-1019).
-#[tokio::test]
-async fn register_without_a_deadline_tells_the_store_the_ceiling() {
-    let (svc, seen) = a_store_registering("unused").await;
-    svc.register_as(
-        Some(REGISTER_CALLER),
-        Deadline::none(),
-        a_registration(Some(&owner_id()), "acme/widgets", ""),
-    )
-    .await
-    .expect("answered");
-    assert_eq!(seen.lock().unwrap().register_timeouts, vec![Some(CEILING)]);
-}
-
-/// A short caller deadline reaches the store, at or below what the caller gave.
-#[tokio::test]
-async fn register_relays_a_short_caller_deadline_to_the_store() {
-    let (svc, seen) = a_store_registering("unused").await;
-    svc.register_as(
-        Some(REGISTER_CALLER),
-        Deadline::after(Duration::from_millis(300)),
-        a_registration(Some(&owner_id()), "acme/widgets", ""),
-    )
-    .await
-    .expect("answered");
-    let told = seen.lock().unwrap().register_timeouts[0].expect("a grpc-timeout");
-    assert!(told <= Duration::from_millis(300), "told {told:?}");
-    assert!(told < CEILING, "told {told:?}");
-}
-
-/// The store's refusals cross with their code AND their message.
-#[tokio::test]
-async fn a_store_refusal_on_register_is_relayed_with_its_words() {
-    for (code, message) in [
-        (
-            Code::AlreadyExists,
-            "local/x/acme/widgets is registered by another owner 'mauve porcupine'",
-        ),
-        (
-            Code::PermissionDenied,
-            "segment is not the caller's own 'mauve porcupine 4711'",
-        ),
-    ] {
-        let (svc, seen) = wire(MockDb {
-            register: Some(Err((code, message))),
-            ..Default::default()
-        })
-        .await;
-        let err = svc
-            .register_as(
-                Some(REGISTER_CALLER),
-                Deadline::none(),
-                a_registration(Some(&owner_id()), "acme/widgets", ""),
-            )
-            .await
-            .expect_err("the store refused");
-        assert_eq!(err.code(), code);
-        assert_eq!(err.message(), message);
-        assert_eq!(seen.lock().unwrap().register.len(), 1);
-    }
-}
-
-/// A direct trait call has no peer chain, so it is refused before the store.
-#[tokio::test]
-async fn a_direct_register_call_has_no_peer_chain_and_is_refused() {
-    let (svc, seen) = a_store_registering("unused").await;
-    let err = svc
-        .register_private_project(Request::new(a_registration(
-            Some(&owner_id()),
-            "acme/widgets",
-            "",
-        )))
-        .await
-        .expect_err("no peer chain");
-    assert_eq!(err.code(), Code::PermissionDenied);
-    assert!(seen.lock().unwrap().register.is_empty());
-}
-
-/// A refused register records no claimed identity (yaadgaar 204).
-#[tokio::test]
-async fn a_refused_register_records_no_claimed_principal() {
-    let (svc, _) = a_store_registering("unused").await;
-    let record = the_call_record(svc.register_private_project(Request::new(a_registration(
-        Some(&owner_id()),
-        "acme/widgets",
-        "",
-    ))))
-    .await;
-    assert!(record.contains("PERMISSION_DENIED"), "{record}");
-    assert!(record.contains("RegisterPrivateProject"), "{record}");
-    assert!(!record.contains(OWNER_SEG), "{record}");
+    assert_eq!(seen.resolve.len(), 3);
+    assert!(seen.resolve.iter().all(|r| r.scope.is_none()));
 }

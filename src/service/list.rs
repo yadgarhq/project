@@ -138,11 +138,13 @@ impl Project {
 
 /// One stored row as the load reports it.
 ///
-/// **FIVE FIELDS; THE FOURTH COMES FROM `Meta`, THE FIFTH IS THE ROW'S GRANTS.** `display_name`,
-/// `last_seen_at` and the rest of `Meta` are not on `RegisteredPath` and are not
-/// put on the wire: this rpc answers what resolves and who owns a private row,
-/// not what a project is.
+/// **EIGHT FIELDS: `owner_user_id`, `id` AND `version` COME FROM `Meta`,
+/// `grants` AND `kind` FROM THE ROW.** `display_name`, `last_seen_at` and the
+/// rest of `Meta` are not on `RegisteredPath` and are not put on the wire: this
+/// rpc answers what resolves, to which id, and who owns an owned row, not what
+/// a project is.
 fn registered(project: pb::Project) -> pb::RegisteredPath {
+    let meta = project.meta;
     pb::RegisteredPath {
         path: project.path,
         status: project.status,
@@ -164,15 +166,23 @@ fn registered(project: pb::Project) -> pb::RegisteredPath {
         // row, as owned by nobody. Never derived here from the path or from
         // `created_by`: D12 calls those audit identity, distinct from
         // ownership.
-        owner_user_id: project
-            .meta
-            .map(|meta| meta.owner_user_id)
+        owner_user_id: meta
+            .as_ref()
+            .map(|m| m.owner_user_id.clone())
             .unwrap_or_default(),
         // THE ROW'S OWN TEAM GRANTS, AS THE STORE HOLDS THEM (team access
         // stage 5, ADR-0962). Never inherited here: the gateway computes
         // inheritance from the whole load. Relayed on a private row too, where
         // the store holds none and the gateway ignores any (a store defect).
         grants: project.grants,
+        // THE PROJECT URN, THE KIND AND THE VERSION (proto v2.0.0, ADR-1781).
+        // The gateway stamps the id into `Scope.project_id`, decides the class
+        // from the kind, and sends the version as `expect_version` on rename,
+        // archive and unarchive. `""`, UNSPECIFIED and `0` when the store sent
+        // no `Meta` or predates the field.
+        kind: project.kind,
+        id: meta.as_ref().map(|m| m.id.clone()).unwrap_or_default(),
+        version: meta.as_ref().map_or(0, |m| m.version),
     }
 }
 

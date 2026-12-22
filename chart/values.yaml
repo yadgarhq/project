@@ -405,12 +405,14 @@ networkPolicy:
   # cluster. It is a defensible default until then, and should not be left
   # `false` by habit after.
   enabled: false
-  # THE WORKLOADS ALLOWED TO REACH 50052 — EMPTY, AND THAT IS MEASURED RATHER
-  # THAN A PLACEHOLDER. `yadgarhq/gateway`'s chart declares exactly two
-  # upstreams, `task` and `iam` — no `project` key — and ledger 739 records
-  # directly that gateway reaches no ProjectService. Nothing in this
-  # deployment dials `project` on 50052 yet, so there is no workload to name
-  # here.
+  # THE WORKLOADS ALLOWED TO REACH 50052. The caller is `gateway` (#1067): it
+  # loads the registry (`ListProjects`), resolves for a user
+  # (`ResolveProject`), and is the only caller of `CreateProject`,
+  # `RenameProject`, `ArchiveProject` and `UnarchiveProject`, each admitted by
+  # its leaf's common name, `gateway-caller` (ADR-1784). The `seeder` Job also
+  # calls `SyncProjects`. The list stays empty in this chart: a pod selector
+  # belongs to the deployment, so a deployment that turns the policy on names
+  # `gateway` and the seeder here.
   #
   # THIS IS THE CONSEQUENCE THAT MATTERS MOST IN THIS FILE. The template's
   # `fail` guard refuses to render rather than open 50052 to every pod in the
@@ -428,8 +430,8 @@ networkPolicy:
   # should not be silently installed with either an allow-all or a deny-all —
   # but it is written here because it is the one thing about this chart's
   # NetworkPolicy that can surprise the next person who flips that shared
-  # switch. Name the workload once `project` gets a real caller; until then,
-  # do not special-case the template to skip the policy quietly when this list
+  # switch. Name the callers above in the deployment's values; never
+  # special-case the template to skip the policy quietly when this list
   # is empty — that would install the chart with 50052 open to every pod while
   # a reviewer reading `networkPolicy.enabled: true` believed `project` was
   # covered. The loud refusal is the feature.
