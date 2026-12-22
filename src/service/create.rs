@@ -42,7 +42,7 @@ const LOCAL_ROOT: &str = "local";
 /// The caller check. `None` (no TLS, no client certificate, an ambiguous
 /// subject) is a refusal. The refusal is a WIRING fault, not a membership fact,
 /// and its message says so.
-pub(super) fn admit(rpc: &str, caller: Option<&str>) -> Result<(), Status> {
+fn admit_caller(rpc: &str, caller: Option<&str>) -> Result<(), Status> {
     if caller == Some(GATEWAY_CALLER) {
         return Ok(());
     }
@@ -54,16 +54,70 @@ pub(super) fn admit(rpc: &str, caller: Option<&str>) -> Result<(), Status> {
     )))
 }
 
+/// The two identity checks for a call that names a user, in order:
+///
+/// 1. **The caller** is [`GATEWAY_CALLER`], else `PERMISSION_DENIED`.
+/// 2. **The principal** is a canonical `yadgar:user:<uuidv7>`, else
+///    `INVALID_ARGUMENT`. A system principal (the seeder's included) names no
+///    owner.
+///
+/// Both run before the relay, so a refused call never reaches the store.
+/// [`recorded_scope`] calls this too, so what D67 records cannot drift from
+/// who is admitted.
+pub(super) fn admit_user(rpc: &str, caller: Option<&str>, user_id: &str) -> Result<(), Status> {
+    admit_caller(rpc, caller)?;
+    if is_canonical_user_id(user_id) {
+        return Ok(());
+    }
+    Err(Status::invalid_argument(format!(
+        "{rpc}: the user id must be a canonical yadgar:user:<lowercase uuidv7> (ADR-0954); \
+         a system principal or an absent scope names no owner"
+    )))
+}
+
+/// [`admit_user`] for a request that carries a `Scope`. An absent Scope is
+/// `INVALID_ARGUMENT`, as a non-canonical user id is.
+fn admit(rpc: &str, caller: Option<&str>, scope: Option<&Scope>) -> Result<(), Status> {
+    admit_user(rpc, caller, scope.map_or("", |s| s.user_id.as_str()))
+}
+
+/// The prefix `iam-db` mints every user id with: `yadgar:user:<uuidv7>`.
+const USER_ID_PREFIX: &str = "yadgar:user:";
+
+/// Whether `id` is spelt EXACTLY as `iam-db` mints it: `yadgar:user:`, then a
+/// lowercase, hyphenated 8-4-4-4-12 uuid of version 7 and RFC 4122 variant.
+///
+/// **DUPLICATED, NOT IMPORTED,** from `yadgarhq/gateway`
+/// `src/project/account.rs` (`is_canonical_user_id`): the two repositories
+/// share no crate (D4). Keep the two in step; the literal tests in
+/// `service/tests.rs` pin this copy.
+pub(super) fn is_canonical_user_id(id: &str) -> bool {
+    let Some(uuid) = id.strip_prefix(USER_ID_PREFIX) else {
+        return false;
+    };
+    let bytes = uuid.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    let shape_ok = bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+    });
+    shape_ok && bytes[14] == b'7' && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+}
+
 /// The Scope D67 records for an owned-row call.
 ///
 /// **ONLY AN ADMITTED CALL'S IDENTITY IS RECORDED** (yaadgaar 204): the
-/// gateway attested it. Anything else keeps only `request_id`, D67's join key.
+/// gateway's caller AND a canonical user. Anything else keeps only
+/// `request_id`, D67's join key, so the gateway's leaf carrying the seeder's
+/// principal is not attributed to the seeder.
 pub(super) fn recorded_scope(
     caller: Option<&str>,
     scope: Option<&Scope>,
 ) -> yadgar_telemetry::observe::Scope {
     let claimed = super::tel_scope(scope);
-    if caller == Some(GATEWAY_CALLER) {
+    if admit("recorded", caller, scope).is_ok() {
         return claimed;
     }
     yadgar_telemetry::observe::Scope {
@@ -176,7 +230,7 @@ impl Project {
 
         call.run(
             async move {
-                admit("CreateProject", caller)?;
+                admit("CreateProject", caller, scope.as_ref())?;
                 let kind = check_name(kind, &name)?;
                 // EMPTY MEANS THE LAST SEGMENT (the contract).
                 let display_name = if display_name.is_empty() {
@@ -242,7 +296,7 @@ impl Project {
 
         call.run(
             async move {
-                admit("RenameProject", caller)?;
+                admit("RenameProject", caller, scope.as_ref())?;
                 let store = Request::new(pb::RenameProjectRequest {
                     idempotency,
                     scope,
@@ -293,7 +347,7 @@ impl Project {
 
         call.run(
             async move {
-                admit("ArchiveProject", caller)?;
+                admit("ArchiveProject", caller, scope.as_ref())?;
                 let store = Request::new(pb::ArchiveProjectRequest {
                     idempotency,
                     scope,
@@ -343,7 +397,7 @@ impl Project {
 
         call.run(
             async move {
-                admit("UnarchiveProject", caller)?;
+                admit("UnarchiveProject", caller, scope.as_ref())?;
                 let store = Request::new(pb::UnarchiveProjectRequest {
                     idempotency,
                     scope,

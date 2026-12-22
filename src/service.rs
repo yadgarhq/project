@@ -175,7 +175,9 @@ impl Project {
                     // reads accept its absence (ledger 762).
                     None
                 } else {
-                    create::admit("ResolveProject for a user_id", caller)?;
+                    // The caller, then the user id (ADR-1781): only the
+                    // gateway attests a user, and only a canonical one.
+                    create::admit_user("ResolveProject", caller, &req.user_id)?;
                     // THE ATTESTED USER ALONE, as the gateway sent it.
                     Some(Scope {
                         user_id: req.user_id,

@@ -1475,3 +1475,24 @@ async fn a_resolve_without_a_user_sends_no_scope_from_any_caller() {
     assert_eq!(seen.resolve.len(), 3);
     assert!(seen.resolve.iter().all(|r| r.scope.is_none()));
 }
+
+/// A `user_id` from the gateway must be a canonical `yadgar:user:<uuidv7>`:
+/// otherwise INVALID_ARGUMENT, and the store receives nothing.
+#[tokio::test]
+async fn a_non_canonical_user_id_is_refused_before_the_store() {
+    let (svc, seen) = wire(a_store_resolving()).await;
+    for user_id in [
+        "yadgar:system:seeder",
+        "yadgar:user:0192F3C1-0000-7ABC-8DEF-0123456789AB",
+        "yadgar:user:0192f3c1-0000-4abc-8def-0123456789ab",
+        " ",
+        "someone",
+    ] {
+        let err = svc
+            .resolve_as(Some(GATEWAY_CALLER), a_resolve_for(user_id))
+            .await
+            .expect_err(user_id);
+        assert_eq!(err.code(), Code::InvalidArgument, "{user_id:?}: {err:?}");
+    }
+    assert!(seen.lock().unwrap().resolve.is_empty());
+}

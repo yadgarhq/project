@@ -469,6 +469,74 @@ async fn only_the_gateway_may_call_an_owned_row_verb() {
     assert_eq!(seen.lock().unwrap().calls(), 0);
 }
 
+/// THE PRINCIPAL (ADR-0954): after the caller, every owned-row verb needs a
+/// present Scope whose `user_id` is a canonical `yadgar:user:<uuidv7>`.
+/// Otherwise `INVALID_ARGUMENT`, and the store receives nothing.
+#[tokio::test]
+async fn an_absent_or_non_canonical_principal_is_refused_before_the_store() {
+    let (svc, seen) = wire(a_store_answering_all()).await;
+    let bad: [Option<common::Scope>; 5] = [
+        None,
+        Some(common::Scope::default()),
+        Some(common::Scope {
+            user_id: "yadgar:system:seeder".into(),
+            ..Default::default()
+        }),
+        Some(common::Scope {
+            user_id: USER.to_uppercase(),
+            ..Default::default()
+        }),
+        Some(common::Scope {
+            // Version 4.
+            user_id: "yadgar:user:0192f3c1-0000-4abc-8def-0123456789ab".into(),
+            ..Default::default()
+        }),
+    ];
+    for scope in bad {
+        let mut create = a_create(pb::ProjectKind::Private, "acme/widgets");
+        create.scope = scope.clone();
+        let mut rename = a_rename();
+        rename.scope = scope.clone();
+        let mut archive = an_archive();
+        archive.scope = scope.clone();
+        let mut unarchive = an_unarchive();
+        unarchive.scope = scope.clone();
+        let errs = [
+            svc.create_as(Some(GATEWAY_CALLER), Request::new(create))
+                .await
+                .expect_err("create"),
+            svc.rename_as(Some(GATEWAY_CALLER), Request::new(rename))
+                .await
+                .expect_err("rename"),
+            svc.archive_as(Some(GATEWAY_CALLER), Request::new(archive))
+                .await
+                .expect_err("archive"),
+            svc.unarchive_as(Some(GATEWAY_CALLER), Request::new(unarchive))
+                .await
+                .expect_err("unarchive"),
+        ];
+        for err in errs {
+            assert_eq!(err.code(), Code::InvalidArgument, "{scope:?}: {err:?}");
+        }
+    }
+    assert_eq!(seen.lock().unwrap().calls(), 0);
+}
+
+/// The caller is checked before the principal: a wrong caller with no Scope
+/// is PERMISSION_DENIED, not INVALID_ARGUMENT.
+#[tokio::test]
+async fn the_caller_is_checked_before_the_principal() {
+    let (svc, seen) = wire(a_store_answering_all()).await;
+    let mut archive = an_archive();
+    archive.scope = None;
+    let err = svc
+        .archive_as(Some("task-caller"), Request::new(archive))
+        .await
+        .expect_err("wrong caller");
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert_eq!(seen.lock().unwrap().calls(), 0);
+}
+
 /// A direct trait call carries no peer chain, so it names no caller and is
 /// refused: the handler reads the caller from the verified leaf.
 #[tokio::test]

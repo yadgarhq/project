@@ -234,11 +234,49 @@ fn an_admitted_owned_row_call_records_its_principal() {
     assert_eq!(tel.project_id, "a/claimed-project");
 }
 
-/// A refused call records its `request_id` and no identity claim.
+/// The spelling `iam-db` mints, and nothing else (copied from the gateway's
+/// `account.rs` tests' intent; the crates share no code, D4).
+#[test]
+fn only_a_canonical_v7_user_id_is_canonical() {
+    assert!(create::is_canonical_user_id(A_USER));
+    assert!(create::is_canonical_user_id(
+        "yadgar:user:0192f3c1-0000-7abc-bdef-0123456789ab"
+    ));
+    for id in [
+        "",
+        "yadgar:system:seeder",
+        "yadgar:user:",
+        "yadgar:user:0192F3C1-0000-7ABC-8DEF-0123456789AB",
+        "YADGAR:USER:0192f3c1-0000-7abc-8def-0123456789ab",
+        // Version 4.
+        "yadgar:user:0192f3c1-0000-4abc-8def-0123456789ab",
+        // Variant `c` (not RFC 4122).
+        "yadgar:user:0192f3c1-0000-7abc-cdef-0123456789ab",
+        // No hyphens.
+        "yadgar:user:0192f3c100007abc8def0123456789ab",
+        // Padded.
+        " yadgar:user:0192f3c1-0000-7abc-8def-0123456789ab",
+        "yadgar:user:0192f3c1-0000-7abc-8def-0123456789ab ",
+        // A non-hex letter.
+        "yadgar:user:0192f3c1-0000-7abc-8def-0123456789ag",
+        "0192f3c1-0000-7abc-8def-0123456789ab",
+    ] {
+        assert!(!create::is_canonical_user_id(id), "{id:?}");
+    }
+}
+
+/// A refused call records its `request_id` and no identity claim: a wrong
+/// caller, the gateway's caller with a system principal (the seeder's
+/// forgery), the gateway's caller with a non-canonical id, and no Scope.
 #[test]
 fn a_refused_owned_row_call_records_only_its_request_id() {
     let user = a_claimed_scope(A_USER);
+    let seeder = a_claimed_scope(SEEDER_PRINCIPAL);
+    let upper = a_claimed_scope(&A_USER.to_uppercase());
     for (caller, scope) in [
+        (Some(GATEWAY_CALLER), Some(&seeder)),
+        (Some(GATEWAY_CALLER), Some(&upper)),
+        (Some(GATEWAY_CALLER), None),
         (Some(SYNC_CALLER), Some(&user)),
         (Some("gateway-caller "), Some(&user)),
         (None, Some(&user)),
