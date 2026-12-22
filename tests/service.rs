@@ -1481,18 +1481,23 @@ async fn a_resolve_without_a_user_sends_no_scope_from_any_caller() {
 #[tokio::test]
 async fn a_non_canonical_user_id_is_refused_before_the_store() {
     let (svc, seen) = wire(a_store_resolving()).await;
-    for user_id in [
+    for case in [
         "yadgar:system:seeder",
         "yadgar:user:0192F3C1-0000-7ABC-8DEF-0123456789AB",
         "yadgar:user:0192f3c1-0000-4abc-8def-0123456789ab",
         " ",
         "someone",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The case NUMBER in the messages, not the id: a test failure prints
+        // no user id (CodeQL `rust/cleartext-logging`).
         let err = svc
-            .resolve_as(Some(GATEWAY_CALLER), a_resolve_for(user_id))
+            .resolve_as(Some(GATEWAY_CALLER), a_resolve_for(case.1))
             .await
-            .expect_err(user_id);
-        assert_eq!(err.code(), Code::InvalidArgument, "{user_id:?}: {err:?}");
+            .expect_err("a non-canonical id is refused");
+        assert_eq!(err.code(), Code::InvalidArgument, "case {}", case.0);
     }
     assert!(seen.lock().unwrap().resolve.is_empty());
 }

@@ -492,7 +492,7 @@ async fn an_absent_or_non_canonical_principal_is_refused_before_the_store() {
             ..Default::default()
         }),
     ];
-    for scope in bad {
+    for (case, scope) in bad.into_iter().enumerate() {
         let mut create = a_create(pb::ProjectKind::Private, "acme/widgets");
         create.scope = scope.clone();
         let mut rename = a_rename();
@@ -516,7 +516,8 @@ async fn an_absent_or_non_canonical_principal_is_refused_before_the_store() {
                 .expect_err("unarchive"),
         ];
         for err in errs {
-            assert_eq!(err.code(), Code::InvalidArgument, "{scope:?}: {err:?}");
+            // The case number, not the Scope: a failure prints no user id.
+            assert_eq!(err.code(), Code::InvalidArgument, "case {case}");
         }
     }
     assert_eq!(seen.lock().unwrap().calls(), 0);
