@@ -67,7 +67,7 @@ fn limits() -> ServerLimits {
     .expect("the chart defaults are inside the library's ranges")
 }
 
-use yadgar_project::service::{Project, REGISTER_CALLER, SEEDER_PRINCIPAL, SYNC_CALLER};
+use yadgar_project::service::{Project, GATEWAY_CALLER, SEEDER_PRINCIPAL, SYNC_CALLER};
 
 // ---------------------------------------------------------------------------
 // Fixtures.
@@ -160,8 +160,9 @@ fn a_declaration(user_id: &str) -> pb::ProjectServiceSyncProjectsRequest {
 #[derive(Default)]
 struct Held {
     syncs: Vec<pb::SyncProjectsRequest>,
-    /// The `RegisterProject` requests `RegisterPrivateProject` relayed
-    /// (yaadgaar 1060).
+    /// The `ResolveProject` requests a user resolve relayed (yaadgaar 1076).
+    resolves: Vec<pb::ResolveProjectRequest>,
+    /// The `RegisterProject` requests `CreateProject` relayed (yaadgaar 1076).
     registers: Vec<pb::RegisterProjectRequest>,
     /// The `grpc-timeout` each sync arrived with (ADR-1019); `None` is none.
     sync_timeouts: Vec<Option<Duration>>,
@@ -230,8 +231,8 @@ impl ProjectDbService for FakeStore {
         &self,
         request: Request<pb::RegisterProjectRequest>,
     ) -> Result<Response<pb::RegisterProjectResponse>, Status> {
-        // `RegisterPrivateProject`'s relay (yaadgaar 1060): record it and
-        // answer with the path it asked for.
+        // `CreateProject`'s relay (yaadgaar 1076): record it and answer with
+        // the path it asked for.
         let req = request.into_inner();
         let meta = common::Meta {
             project_id: req.path.clone(),
@@ -246,14 +247,28 @@ impl ProjectDbService for FakeStore {
         self.held.lock().unwrap().registers.push(req);
         Ok(Response::new(pb::RegisterProjectResponse {
             meta: Some(meta),
+            existed: false,
+            status: pb::ProjectStatus::Active as i32,
         }))
     }
 
     async fn resolve_project(
         &self,
-        _: Request<pb::ResolveProjectRequest>,
+        request: Request<pb::ResolveProjectRequest>,
     ) -> Result<Response<pb::ResolveProjectResponse>, Status> {
-        Err(never("ResolveProject"))
+        // The per-caller resolve over the wire (yaadgaar 1076): record it and
+        // answer one row.
+        self.held
+            .lock()
+            .unwrap()
+            .resolves
+            .push(request.into_inner());
+        Ok(Response::new(pb::ResolveProjectResponse {
+            resolved_path: "acme/widgets".into(),
+            exact: true,
+            id: "yadgar:project:0192f3c1-the-store-s-id".into(),
+            ..Default::default()
+        }))
     }
 
     async fn get_project(
@@ -304,6 +319,13 @@ impl ProjectDbService for FakeStore {
         _: Request<pb::ArchiveProjectRequest>,
     ) -> Result<Response<pb::ArchiveProjectResponse>, Status> {
         Err(never("ArchiveProject"))
+    }
+
+    async fn unarchive_project(
+        &self,
+        _: Request<pb::UnarchiveProjectRequest>,
+    ) -> Result<Response<pb::UnarchiveProjectResponse>, Status> {
+        Err(never("UnarchiveProject"))
     }
 
     async fn sync_projects(
@@ -993,34 +1015,35 @@ async fn red_adr1019_the_sync_handler_gives_up_with_its_caller() {
 }
 
 // ---------------------------------------------------------------------------
-// RegisterPrivateProject over the wire (yaadgaar 1060, ADR-1767).
+// CreateProject over the wire (yaadgaar 1076, ADR-1784).
 // ---------------------------------------------------------------------------
 
 /// The gateway's leaf reaches the store; every other verifying leaf is
 /// refused PERMISSION_DENIED before it. Only a handshake proves the handler
 /// reads the caller off the certificate the listener verified.
 #[tokio::test]
-async fn only_the_gateway_s_leaf_may_register_a_private_project() {
+async fn only_the_gateway_s_leaf_may_create_a_project() {
     let store = FakeStore::answering(Ok(store_counts()));
     let pki = Pki::new();
     let (port, _files) = serve_project(&pki, project_over(&store).await).await;
-    let seg = "0192f3c1-0000-7abc-8def-0123456789ab";
-    let request = || pb::ProjectServiceRegisterPrivateProjectRequest {
+    let user = "yadgar:user:0192f3c1-0000-7abc-8def-0123456789ab";
+    let request = || pb::ProjectServiceCreateProjectRequest {
         idempotency: Some(common::Idempotency {
-            key: "idem-wire-register".into(),
+            key: "idem-wire-create".into(),
         }),
         scope: Some(common::Scope {
-            user_id: format!("yadgar:user:{seg}"),
+            user_id: user.into(),
             ..Default::default()
         }),
-        repo: "acme/widgets".into(),
+        kind: pb::ProjectKind::Private as i32,
+        name: "group/sub/repo".into(),
         display_name: String::new(),
     };
 
     for name in [SYNC_CALLER, "iam-caller", "task-caller", "project-caller"] {
         let err = client_as(port, &pki, pki.client(name))
             .await
-            .register_private_project(request())
+            .create_project(request())
             .await
             .expect_err(name);
         assert_eq!(err.code(), Code::PermissionDenied, "{name:?}: {err:?}");
@@ -1030,16 +1053,83 @@ async fn only_the_gateway_s_leaf_may_register_a_private_project() {
         "a refused leaf reached the store"
     );
 
-    let registered = client_as(port, &pki, pki.client(REGISTER_CALLER))
+    let created = client_as(port, &pki, pki.client(GATEWAY_CALLER))
         .await
-        .register_private_project(request())
+        .create_project(request())
         .await
         .expect("the gateway's leaf is admitted")
         .into_inner();
-    let path = format!("local/{seg}/acme/widgets");
-    assert_eq!(registered.path, path);
-    assert_eq!(registered.meta.expect("the store's meta").project_id, path);
+    assert_eq!(created.name, "group/sub/repo");
+    assert_eq!(created.meta.expect("the store's meta").owner_user_id, user);
     let registers = store.held.lock().unwrap().registers.clone();
     assert_eq!(registers.len(), 1);
-    assert_eq!(registers[0].path, path);
+    assert_eq!(registers[0].path, "group/sub/repo");
+    assert_eq!(registers[0].kind, pb::ProjectKind::Private as i32);
+}
+
+/// `RegisterPrivateProject` is deprecated (ADR-1784): even the gateway's own
+/// leaf gets UNIMPLEMENTED naming `CreateProject`, and nothing reaches the
+/// store.
+#[tokio::test]
+#[allow(deprecated)] // The rpc under test is the deprecated one.
+async fn register_private_project_answers_unimplemented_over_the_wire() {
+    let store = FakeStore::answering(Ok(store_counts()));
+    let pki = Pki::new();
+    let (port, _files) = serve_project(&pki, project_over(&store).await).await;
+    let err = client_as(port, &pki, pki.client(GATEWAY_CALLER))
+        .await
+        .register_private_project(pb::ProjectServiceRegisterPrivateProjectRequest {
+            idempotency: None,
+            scope: Some(common::Scope {
+                user_id: "yadgar:user:0192f3c1-0000-7abc-8def-0123456789ab".into(),
+                ..Default::default()
+            }),
+            repo: "acme/widgets".into(),
+            display_name: String::new(),
+        })
+        .await
+        .expect_err("the rpc is deprecated");
+    assert_eq!(err.code(), Code::Unimplemented, "{err:?}");
+    assert!(err.message().contains("CreateProject"), "{err:?}");
+    assert!(store.held.lock().unwrap().registers.is_empty());
+}
+
+/// ResolveProject with a `user_id` over real mTLS (ADR-1781): every other
+/// verifying leaf is PERMISSION_DENIED before the store; the gateway's leaf
+/// reaches it with the user as `scope.user_id`.
+#[tokio::test]
+async fn only_the_gateway_s_leaf_may_resolve_for_a_user() {
+    let store = FakeStore::answering(Ok(store_counts()));
+    let pki = Pki::new();
+    let (port, _files) = serve_project(&pki, project_over(&store).await).await;
+    let user = "yadgar:user:0192f3c1-0000-7abc-8def-0123456789ab";
+    let request = || pb::ProjectServiceResolveProjectRequest {
+        candidate_path: "acme/widgets/sub".into(),
+        user_id: user.into(),
+    };
+
+    for name in [SYNC_CALLER, "iam-caller", "task-caller", "project-caller"] {
+        let err = client_as(port, &pki, pki.client(name))
+            .await
+            .resolve_project(request())
+            .await
+            .expect_err(name);
+        assert_eq!(err.code(), Code::PermissionDenied, "{name:?}");
+    }
+    assert!(
+        store.held.lock().unwrap().resolves.is_empty(),
+        "a refused leaf reached the store"
+    );
+
+    let resolved = client_as(port, &pki, pki.client(GATEWAY_CALLER))
+        .await
+        .resolve_project(request())
+        .await
+        .expect("the gateway's leaf is admitted")
+        .into_inner();
+    assert_eq!(resolved.id, "yadgar:project:0192f3c1-the-store-s-id");
+    let resolves = store.held.lock().unwrap().resolves.clone();
+    assert_eq!(resolves.len(), 1);
+    let scope = resolves[0].scope.as_ref().expect("a Scope");
+    assert!(scope.user_id == user, "the store got another user");
 }

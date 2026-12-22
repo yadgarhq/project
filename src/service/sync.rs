@@ -189,8 +189,8 @@ pub(super) fn recorded_scope(
 /// itself: that one carries the store hop's response metadata, which is not
 /// this hop's to forward.
 ///
-/// `RegisterPrivateProject` relays through it too (ADR-1767), with `op` naming
-/// which verb the store refused, so the two verbs' log lines stay apart.
+/// The owned-row verbs (`service/create.rs`, ADR-1784) relay through it too,
+/// with `op` naming which verb the store refused, so their log lines stay apart.
 pub(super) fn relay_refusal(status: Status, op: &str) -> Status {
     tracing::warn!(
         op,

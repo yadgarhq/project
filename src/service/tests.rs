@@ -129,7 +129,8 @@ fn a_refused_sync_records_only_its_request_id() {
 }
 
 // ---------------------------------------------------------------------------
-// RegisterPrivateProject (yaadgaar 1060, ADR-1767).
+// CreateProject, RenameProject, ArchiveProject, UnarchiveProject (ADR-1784,
+// ADR-1785, yaadgaar 1076).
 // ---------------------------------------------------------------------------
 
 /// A real uuidv7 user id, as `iam-db` mints one.
@@ -137,16 +138,108 @@ const A_USER: &str = "yadgar:user:0192f3c1-0000-7abc-8def-0123456789ab";
 
 /// Pinned by LITERAL (ADR-0599): the gateway's leaf, as `platform` issues it.
 #[test]
-fn the_admitted_register_caller_is_the_gateway_leaf() {
-    assert_eq!(REGISTER_CALLER, "gateway-caller");
+fn the_admitted_owned_row_caller_is_the_gateway_leaf() {
+    assert_eq!(GATEWAY_CALLER, "gateway-caller");
+}
+
+/// PRIVATE: two or more segments of `[a-z0-9._-]`, neither `.` nor `..`, first
+/// segment not `local` (plan, "project (logic tier)").
+#[test]
+fn a_private_name_is_two_or_more_lowercase_segments_outside_local() {
+    for name in [
+        "a/b",
+        "group/sub/repo",
+        "yadgarhq/project",
+        "acme/yadgar.io",
+        "my_org/my-repo.v2",
+        "a/b/c/d/e",
+        "locals/x",
+        "a/local",
+        "a/.b",
+    ] {
+        assert!(create::is_private_name(name), "{name:?}");
+    }
+}
+
+#[test]
+fn a_private_name_refuses_every_near_miss() {
+    for name in [
+        "",
+        "a",
+        "local/x",
+        "LOCAL/x",
+        "Local/a/b",
+        "local/a/b",
+        "/a/b",
+        "a/b/",
+        "a//b",
+        "A/b",
+        "a/B",
+        "a/..",
+        "../b",
+        "a/.",
+        "a b/c",
+        "a/b\n",
+        "a/é",
+        "https://github.com/a/b",
+    ] {
+        assert!(!create::is_private_name(name), "{name:?}");
+    }
+}
+
+/// LOCAL: exactly `local/<segment>`.
+#[test]
+fn a_local_name_is_exactly_local_and_one_segment() {
+    for name in ["local/x", "local/notes", "local/aws-work", "local/a.b_c-d"] {
+        assert!(create::is_local_name(name), "{name:?}");
+    }
+    for name in [
+        "",
+        "local",
+        "local/",
+        "local/a/b",
+        "LOCAL/x",
+        "local/X",
+        "local/.",
+        "local/..",
+        "notes",
+        "a/b",
+        "x/local/y",
+    ] {
+        assert!(!create::is_local_name(name), "{name:?}");
+    }
+}
+
+/// The store answers rename, archive and unarchive with `meta` only, so the
+/// tier names the kind from the owned row's name: `local/...` is LOCAL,
+/// anything else PRIVATE (the class `project-db`'s `owned_kind` enforces).
+#[test]
+fn an_owned_name_s_kind_follows_its_local_prefix() {
+    assert_eq!(create::kind_of_owned("local/notes"), pb::ProjectKind::Local);
+    assert_eq!(create::kind_of_owned("LOCAL/notes"), pb::ProjectKind::Local);
+    assert_eq!(create::kind_of_owned("acme/x"), pb::ProjectKind::Private);
+    assert_eq!(create::kind_of_owned("locals/x"), pb::ProjectKind::Private);
+    assert_eq!(create::kind_of_owned("g/sub/r"), pb::ProjectKind::Private);
+}
+
+/// YAADGAAR 204, applied to the owned-row verbs. An admitted call records its
+/// Scope whole: the gateway attested it.
+#[test]
+fn an_admitted_owned_row_call_records_its_principal() {
+    let scope = a_claimed_scope(A_USER);
+    let tel = create::recorded_scope(Some(GATEWAY_CALLER), Some(&scope));
+    assert_eq!(tel.user_id, A_USER);
+    assert_eq!(tel.request_id, "the-seeder-s-request-id");
+    assert_eq!(tel.instance_id, "a-claimed-instance");
+    assert_eq!(tel.project_id, "a/claimed-project");
 }
 
 /// The spelling `iam-db` mints, and nothing else (copied from the gateway's
 /// `account.rs` tests' intent; the crates share no code, D4).
 #[test]
 fn only_a_canonical_v7_user_id_is_canonical() {
-    assert!(register::is_canonical_user_id(A_USER));
-    assert!(register::is_canonical_user_id(
+    assert!(create::is_canonical_user_id(A_USER));
+    assert!(create::is_canonical_user_id(
         "yadgar:user:0192f3c1-0000-7abc-bdef-0123456789ab"
     ));
     for id in [
@@ -168,86 +261,28 @@ fn only_a_canonical_v7_user_id_is_canonical() {
         "yadgar:user:0192f3c1-0000-7abc-8def-0123456789ag",
         "0192f3c1-0000-7abc-8def-0123456789ab",
     ] {
-        assert!(!register::is_canonical_user_id(id), "{id:?}");
+        assert!(!create::is_canonical_user_id(id), "{id:?}");
     }
 }
 
-#[test]
-fn a_canonical_repo_is_two_lowercase_segments() {
-    for repo in [
-        "a/b",
-        "yadgarhq/project",
-        "acme/yadgar.io",
-        "my_org/my-repo.v2",
-        "0/9",
-        "a/.b",
-        "a/b.git",
-    ] {
-        assert!(register::is_canonical_repo(repo), "{repo:?}");
-    }
-}
-
-/// Refuse, never repair: every near-miss of the canonical form.
-#[test]
-fn a_non_canonical_repo_is_refused() {
-    for repo in [
-        "",
-        " ",
-        "a",
-        "a/b/c",
-        "/a/b",
-        "a/b/",
-        "a/",
-        "/b",
-        "/",
-        "a//b",
-        "A/b",
-        "a/B",
-        "a/b.GIT",
-        "https://github.com/a/b",
-        "github.com:a/b",
-        "a/..",
-        "../b",
-        "a/.",
-        "./b",
-        "a b/c",
-        "a/b c",
-        "a/b\n",
-        "a/é",
-        "a\\b",
-    ] {
-        assert!(!register::is_canonical_repo(repo), "{repo:?}");
-    }
-}
-
-/// YAADGAAR 204, applied to the register verb. An admitted register records
-/// its Scope whole.
-#[test]
-fn an_admitted_register_records_its_principal() {
-    let scope = a_claimed_scope(A_USER);
-    let tel = register::recorded_scope(Some(REGISTER_CALLER), Some(&scope));
-    assert_eq!(tel.user_id, A_USER);
-    assert_eq!(tel.request_id, "the-seeder-s-request-id");
-    assert_eq!(tel.instance_id, "a-claimed-instance");
-    assert_eq!(tel.project_id, "a/claimed-project");
-}
-
-/// A refused register records its `request_id` and no identity claim: a
-/// wrong caller, the gateway's caller with a system principal (the seeder's
+/// A refused call records its `request_id` and no identity claim: a wrong
+/// caller, the gateway's caller with a system principal (the seeder's
 /// forgery), the gateway's caller with a non-canonical id, and no Scope.
 #[test]
-fn a_refused_register_records_only_its_request_id() {
+fn a_refused_owned_row_call_records_only_its_request_id() {
     let user = a_claimed_scope(A_USER);
     let seeder = a_claimed_scope(SEEDER_PRINCIPAL);
     let upper = a_claimed_scope(&A_USER.to_uppercase());
     for (caller, scope) in [
+        (Some(GATEWAY_CALLER), Some(&seeder)),
+        (Some(GATEWAY_CALLER), Some(&upper)),
+        (Some(GATEWAY_CALLER), None),
         (Some(SYNC_CALLER), Some(&user)),
+        (Some("gateway-caller "), Some(&user)),
         (None, Some(&user)),
-        (Some(REGISTER_CALLER), Some(&seeder)),
-        (Some(REGISTER_CALLER), Some(&upper)),
-        (Some(REGISTER_CALLER), None),
+        (None, None),
     ] {
-        let tel = register::recorded_scope(caller, scope);
+        let tel = create::recorded_scope(caller, scope);
         let want = scope.map_or("", |_| "the-seeder-s-request-id");
         assert_eq!(tel.request_id, want, "{caller:?}");
         assert_eq!(tel.user_id, "", "{caller:?} {scope:?}");
@@ -256,20 +291,9 @@ fn a_refused_register_records_only_its_request_id() {
     }
 }
 
-/// The register's telemetry payload carries the path and no owner id.
-///
-/// **THE MUTATION THAT REDS IT:** render the whole response with `{r:?}`.
+/// The owned-row verbs' telemetry payload is the name and nothing else:
+/// `meta` carries `owner_user_id`.
 #[test]
-fn the_register_payload_carries_no_owner_id() {
-    let path = "local/0192f3c1-0000-7abc-8def-0123456789ab/acme/widgets";
-    let response = pb::ProjectServiceRegisterPrivateProjectResponse {
-        meta: Some(crate::pb::yadgar::common::v1::Meta {
-            owner_user_id: "yadgar:user:an-owner-telemetry-must-not-carry".into(),
-            project_id: path.into(),
-            ..Default::default()
-        }),
-        path: path.into(),
-    };
-    let payload = register::register_payload(&response);
-    assert_eq!(payload, path);
+fn the_owned_row_payload_is_the_name_only() {
+    assert_eq!(create::name_payload("local/notes"), "local/notes");
 }
