@@ -81,6 +81,8 @@ struct Recorded {
     unarchive: Vec<pb::UnarchiveProjectRequest>,
     /// The `grpc-timeout` each `RegisterProject` arrived with (ADR-1019).
     register_timeouts: Vec<Option<String>>,
+    /// The same, for each `ArchiveProject`.
+    archive_timeouts: Vec<Option<String>>,
 }
 
 impl Recorded {
@@ -108,17 +110,39 @@ fn answer<T: Clone>(canned: &Option<Canned<T>>, rpc: &str) -> Result<Response<T>
     }
 }
 
+/// The raw `grpc-timeout` a store call arrived with; `None` is no header.
+fn grpc_timeout<T>(request: &Request<T>) -> Option<String> {
+    request
+        .metadata()
+        .get("grpc-timeout")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// The wire form (digits and one unit letter) as a `Duration`. Parsed here
+/// rather than through `yadgar-dial`, so the test does not trust the code it
+/// checks.
+fn parse_timeout(raw: &str) -> Duration {
+    let (digits, unit) = raw.split_at(raw.len() - 1);
+    let n: u64 = digits.parse().expect("digits");
+    match unit {
+        "H" => Duration::from_secs(n * 3600),
+        "M" => Duration::from_secs(n * 60),
+        "S" => Duration::from_secs(n),
+        "m" => Duration::from_millis(n),
+        "u" => Duration::from_micros(n),
+        "n" => Duration::from_nanos(n),
+        other => panic!("grpc-timeout unit {other:?} in {raw:?}"),
+    }
+}
+
 #[tonic::async_trait]
 impl ProjectDbService for MockDb {
     async fn register_project(
         &self,
         request: Request<pb::RegisterProjectRequest>,
     ) -> Result<Response<pb::RegisterProjectResponse>, Status> {
-        let timeout = request
-            .metadata()
-            .get("grpc-timeout")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let timeout = grpc_timeout(&request);
         let mut seen = self.seen.lock().unwrap();
         seen.register_timeouts.push(timeout);
         seen.register.push(request.into_inner());
@@ -137,7 +161,10 @@ impl ProjectDbService for MockDb {
         &self,
         request: Request<pb::ArchiveProjectRequest>,
     ) -> Result<Response<pb::ArchiveProjectResponse>, Status> {
-        self.seen.lock().unwrap().archive.push(request.into_inner());
+        let timeout = grpc_timeout(&request);
+        let mut seen = self.seen.lock().unwrap();
+        seen.archive_timeouts.push(timeout);
+        seen.archive.push(request.into_inner());
         answer(&self.archive, "ArchiveProject")
     }
 
@@ -421,17 +448,7 @@ async fn create_without_a_deadline_tells_the_store_the_ceiling() {
     let raw = timeouts[0]
         .clone()
         .expect("no grpc-timeout reached the store");
-    // The wire form: digits and one unit letter. Parsed here rather than
-    // through `yadgar-dial`, so the test does not trust the code it checks.
-    let (digits, unit) = raw.split_at(raw.len() - 1);
-    let n: u64 = digits.parse().expect("digits");
-    let got = match unit {
-        "S" => Duration::from_secs(n),
-        "m" => Duration::from_millis(n),
-        "u" => Duration::from_micros(n),
-        "n" => Duration::from_nanos(n),
-        other => panic!("grpc-timeout unit {other:?} in {raw:?}"),
-    };
+    let got = parse_timeout(&raw);
     assert_eq!(got, CEILING);
 }
 
@@ -464,6 +481,10 @@ async fn only_the_gateway_may_call_an_owned_row_verb() {
         ];
         for err in errs {
             assert_eq!(err.code(), Code::PermissionDenied, "{caller:?}: {err:?}");
+            // A WIRING refusal, never a membership fact: the gateway must not
+            // render it as `PROJECT_NOT_MEMBER`.
+            assert!(err.message().contains("wiring"), "{}", err.message());
+            assert!(!err.message().contains("member"), "{}", err.message());
         }
     }
     assert_eq!(seen.lock().unwrap().calls(), 0);
@@ -539,16 +560,113 @@ async fn the_caller_is_checked_before_the_principal() {
 }
 
 /// A direct trait call carries no peer chain, so it names no caller and is
-/// refused: the handler reads the caller from the verified leaf.
+/// refused: each HANDLER reads the caller from the verified leaf. A handler
+/// that passed `Some(GATEWAY_CALLER)` instead of the leaf's name is caught.
 #[tokio::test]
 async fn a_direct_call_has_no_peer_chain_and_is_refused() {
     let (svc, seen) = wire(a_store_answering_all()).await;
-    let err = svc
-        .archive_project(Request::new(an_archive()))
+    let errs = [
+        svc.create_project(Request::new(a_create(
+            pb::ProjectKind::Private,
+            "acme/widgets",
+        )))
         .await
-        .expect_err("no caller");
-    assert_eq!(err.code(), Code::PermissionDenied);
+        .expect_err("create"),
+        svc.rename_project(Request::new(a_rename()))
+            .await
+            .expect_err("rename"),
+        svc.archive_project(Request::new(an_archive()))
+            .await
+            .expect_err("archive"),
+        svc.unarchive_project(Request::new(an_unarchive()))
+            .await
+            .expect_err("unarchive"),
+    ];
+    for err in errs {
+        assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+    }
     assert_eq!(seen.lock().unwrap().calls(), 0);
+}
+
+/// Captures every `CallRecord` line `yadgar_telemetry::record::emit` writes,
+/// for as long as the guard `record::set_sink` hands back lives.
+#[derive(Clone, Default)]
+struct RecordCapture(Arc<Mutex<Vec<String>>>);
+
+impl yadgar_telemetry::record::Sink for RecordCapture {
+    fn write_record(&self, line: &str) -> std::io::Result<()> {
+        self.0.lock().expect("the capture").push(line.to_string());
+        Ok(())
+    }
+}
+
+/// The one `CallRecord` line `run` emitted. The sink is THREAD-scoped, and
+/// `#[tokio::test]` runs the handler on the test's own thread.
+async fn the_call_record<F: std::future::Future>(run: F) -> String {
+    let records = RecordCapture::default();
+    {
+        let _sink = yadgar_telemetry::record::set_sink(Arc::new(records.clone()));
+        let _ = run.await;
+    }
+    let lines = records.0.lock().expect("the capture").clone();
+    assert_eq!(lines.len(), 1, "exactly one CallRecord");
+    lines[0].clone()
+}
+
+/// D67, YAADGAAR 204. A refused write from a caller that is not the gateway
+/// is recorded as PERMISSION_DENIED, and the record carries no claimed
+/// principal: the user's uuid does not appear in it.
+#[tokio::test]
+async fn a_refused_write_records_no_claimed_principal() {
+    let uuid = USER.strip_prefix("yadgar:user:").expect("a user id");
+    let (svc, seen) = wire(a_store_answering_all()).await;
+    let caller = Some("task-caller");
+    let records = [
+        (
+            "CreateProject",
+            the_call_record(svc.create_as(
+                caller,
+                Request::new(a_create(pb::ProjectKind::Private, "acme/widgets")),
+            ))
+            .await,
+        ),
+        (
+            "RenameProject",
+            the_call_record(svc.rename_as(caller, Request::new(a_rename()))).await,
+        ),
+        (
+            "ArchiveProject",
+            the_call_record(svc.archive_as(caller, Request::new(an_archive()))).await,
+        ),
+        (
+            "UnarchiveProject",
+            the_call_record(svc.unarchive_as(caller, Request::new(an_unarchive()))).await,
+        ),
+    ];
+    for (rpc, record) in records {
+        assert!(record.contains("PERMISSION_DENIED"), "{rpc}");
+        assert!(record.contains(rpc), "{rpc}");
+        assert!(!record.contains(uuid), "{rpc} recorded the claimed user");
+    }
+    assert_eq!(seen.lock().unwrap().calls(), 0);
+}
+
+/// ADR-1019: a caller's deadline SHORTER than the ceiling is what the store
+/// is told, so a write the gateway has given up on does not run on.
+#[tokio::test]
+async fn archive_relays_a_short_caller_deadline_to_the_store() {
+    let (svc, seen) = wire(a_store_answering_all()).await;
+    let mut request = Request::new(an_archive());
+    request.set_timeout(Duration::from_millis(300));
+    svc.archive_as(Some(GATEWAY_CALLER), request)
+        .await
+        .expect("answered");
+    let raw = seen.lock().unwrap().archive_timeouts[0]
+        .clone()
+        .expect("a grpc-timeout");
+    let told = parse_timeout(&raw);
+    assert!(told <= Duration::from_millis(300), "told {told:?}");
+    assert!(told < CEILING, "told {told:?}");
 }
 
 // ---------------------------------------------------------------------------

@@ -1501,3 +1501,17 @@ async fn a_non_canonical_user_id_is_refused_before_the_store() {
     }
     assert!(seen.lock().unwrap().resolve.is_empty());
 }
+
+/// The HANDLER reads the caller from the verified leaf. A direct trait call
+/// carries no peer chain, so a resolve that names a user is refused before the
+/// store. A handler that passed `Some(GATEWAY_CALLER)` instead is caught.
+#[tokio::test]
+async fn a_direct_resolve_for_a_user_has_no_peer_chain_and_is_refused() {
+    let (svc, seen) = wire(a_store_resolving()).await;
+    let err = svc
+        .resolve_project(a_resolve_for(ATTESTED_USER))
+        .await
+        .expect_err("no caller");
+    assert_eq!(err.code(), Code::PermissionDenied, "{err:?}");
+    assert!(seen.lock().unwrap().resolve.is_empty());
+}
