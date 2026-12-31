@@ -276,7 +276,7 @@ fn a_bind_failure_names_the_listen_address() {
     );
 }
 
-/// ADR-1006: each of the four listener limits is REQUIRED, with no compiled-in
+/// ADR-1006: each of the five listener limits is REQUIRED, with no compiled-in
 /// default (ADR-0569). An absent, non-numeric or out-of-range value refuses the
 /// boot, naming the variable AND the chart value that renders it. Read before
 /// `shared.yaml`, so no mount namespace.
@@ -298,6 +298,10 @@ fn a_missing_or_bad_listener_limit_names_the_variable_and_the_chart_key() {
         (
             "LISTEN_MAX_HEADER_LIST_BYTES",
             "server.limits.maxHeaderListBytes",
+        ),
+        (
+            "LISTEN_MAX_CONNECTION_AGE_SECS",
+            "server.limits.maxConnectionAgeSeconds",
         ),
     ];
     for (var, chart) in keys {
