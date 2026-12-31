@@ -82,7 +82,7 @@ pub const LIMITS_CHART_KEY: &str = "server.limits";
 /// **EAGER.** Every file is read and the rustls acceptor and client verifier
 /// are built here, so a bad mount refuses at boot rather than failing a
 /// stranger's first handshake. The error keeps tonic's reason as its
-/// `source()`; `boot.rs` flattens the chain (ADR-0591).
+/// `source()`; `boot.rs` flattens the chain (ledger 590, 733).
 ///
 /// **ALPN is tonic's, not ours.** `ServerTlsConfig` pushes `h2` onto the
 /// acceptor's protocol list; the handshake tests in `tests/serve_tls.rs` fail

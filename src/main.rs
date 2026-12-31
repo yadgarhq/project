@@ -99,7 +99,7 @@ fn env_required(key: &str) -> Result<String, String> {
 /// `boot::serve_until_drained`, and the listener's unusable identity in
 /// `boot::prepare` (`yadgar_lifecycle::serve_tls::ServeTlsError::Unusable`
 /// keeps tonic's reason as its `source()`) — flattened through the estate's
-/// one error-chain walker (ledger 733, ledger 740, ADR-0591) instead of a
+/// one error-chain walker (ledger 590, 733, 740) instead of a
 /// second copy per call site.
 ///
 /// **THE ONLY `to_string()` SITE IN THIS FILE THAT TAKES IT.** Every other

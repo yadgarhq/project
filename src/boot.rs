@@ -101,7 +101,7 @@ pub fn prepare() -> Result<Prepared, Box<dyn std::error::Error>> {
     // that opens in cleartext because TLS configuration failed, and with one
     // construction site there is nowhere else to write it.
     //
-    // THE CHAIN WALK on both, not `to_string()` (ADR-0591). The shared type
+    // THE CHAIN WALK on both, not `to_string()` (ledger 590, 733). The shared type
     // keeps tonic's reason as `source()` under `ServeTlsError::Unusable`,
     // whose own sentence says only that the identity is unusable; the walk is
     // what reaches `keys may not be consistent`. `from_env`'s refusals carry

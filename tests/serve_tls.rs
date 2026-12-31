@@ -655,7 +655,7 @@ async fn a_certificate_and_a_key_that_do_not_match_refuse_the_boot() {
 /// is unusable. tonic's `Display` is the two words `transport error`; the
 /// reason — rustls's `keys may not be consistent` — is one `source()` hop down.
 /// So the operator reads it only if the refusal is rendered with the estate's
-/// one chain walker (ADR-0591), which is what `boot::prepare` does through
+/// one chain walker (ledger 590, 733), which is what `boot::prepare` does through
 /// `main.rs`'s `refusal`. This asserts the hop is THERE to be walked: rendered
 /// with `chain`, the reason appears; rendered with `to_string()`, it does not.
 #[tokio::test]
