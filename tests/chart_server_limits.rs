@@ -17,10 +17,6 @@ use serde_json::Value;
 use yadgar_lifecycle::serve_tls::ServerLimits;
 
 /// (chart leaf, env variable, ADR-1006 default, the library's range, the range as literals).
-/// The library range is `None` for `maxConnectionAgeSeconds` until the lifecycle
-/// pin carries `ServerLimits::MAX_CONNECTION_AGE_SECS` (yadgarhq/lifecycle#78,
-/// v0.4.0); its literal range is still pinned, and the pin-bump PR replaces the
-/// `None` with the const.
 type Row = (
     &'static str,
     &'static str,
@@ -63,7 +59,7 @@ fn rows() -> [Row; 5] {
             "maxConnectionAgeSeconds",
             "LISTEN_MAX_CONNECTION_AGE_SECS",
             1_800,
-            None,
+            Some(ServerLimits::MAX_CONNECTION_AGE_SECS),
             (1, 86_400),
         ),
     ]
