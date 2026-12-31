@@ -109,7 +109,7 @@ fn an_absent_listen_tls_client_auth_names_the_chart_key_at_the_real_boot_path() 
 }
 
 /// THE LISTENER'S UNUSABLE IDENTITY IS WALKED AT THE REAL BOOT PATH
-/// (ADR-0591). The shared `ServeTlsError::Unusable` keeps tonic's reason one
+/// (ledger 590, 733). The shared `ServeTlsError::Unusable` keeps tonic's reason one
 /// `source()` hop down, under a head that says only "unusable". `boot.rs`
 /// renders it with `main.rs`'s `refusal`; reverting that call site to
 /// `to_string()` drops `keys may not be consistent` and turns this red.
@@ -384,7 +384,7 @@ fn free_port() -> String {
         .to_string()
 }
 
-/// yaadgaar #1486 (ADR-0591): the rotation schedule's refusal keeps its cause
+/// yaadgaar #1486 (ledger 590, 733): the rotation schedule's refusal keeps its cause
 /// out of `Display` (it is the `source`), so the binary must walk the chain. A
 /// poll interval of `60s` is refused naming the knob AND the parse reason,
 /// which prints exactly once.
