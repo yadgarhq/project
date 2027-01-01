@@ -27,12 +27,19 @@
 # those mounts carry.
 #
 # `tls.clientAuth` IS REQUIRED TOO, with no default (B-U5, ledger 925): the
-# binary reads LISTEN_TLS_CLIENT_AUTH whether or not TLS is on. `"off"`,
-# QUOTED — a bare `off` is YAML 1.1's boolean false, which the render
-# check refuses by name — is the value every deployment states until its hop is cut over.
+# binary reads LISTEN_TLS_CLIENT_AUTH whether or not TLS is on. `"required"`,
+# QUOTED, with the client CA the estate names (yaadgaar #1497, ADR-1918):
+# the posture every adopter source states, and the one a later #1497 change
+# requires while `networkPolicy.enabled` is false (this file leaves the policy
+# at its `false` default). D80 then sets `tls.enabled` false, and with TLS off the
+# chart ignores `tls.clientAuth` and renders the constant "off" (ADR-0975
+# parity with iam), so the same file serves both renders. `project-tls` is
+# `tls.certSecret`'s default, whose `ca.crt` is the issuer.
 tls:
   enabled: true
-  clientAuth: "off"
+  clientAuth: "required"
+  clientCaSecret: project-tls
+  clientCaSecretKey: ca.crt
 projectDb:
   tls:
     enabled: true
