@@ -287,7 +287,7 @@ server:
   limits:
     # Most concurrent streams one connection may open. 1..=10000.
     maxConcurrentStreams: 256
-    # How often an idle connection is PINGed, in seconds. 1..=3600.
+    # How often an idle connection is PINGed, in seconds. 2..=3600.
     keepaliveIntervalSeconds: 30
     # How long a PING may go unanswered before the connection closes, in
     # seconds. 1..=600, and strictly below `keepaliveIntervalSeconds`.

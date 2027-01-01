@@ -118,7 +118,7 @@ REQUIRED_BOUNDED_INTEGER = {
     # `yadgar_lifecycle::serve_tls::ServerLimits`'s; `tests/chart_server_limits.rs`
     # holds them to the pinned crate.
     "server.limits.maxConcurrentStreams": (1, 10000),
-    "server.limits.keepaliveIntervalSeconds": (1, 3600),
+    "server.limits.keepaliveIntervalSeconds": (2, 3600),
     "server.limits.keepaliveTimeoutSeconds": (1, 600),
     "server.limits.maxHeaderListBytes": (1024, 1048576),
     "server.limits.maxConnectionAgeSeconds": (1, 86400),
@@ -472,7 +472,7 @@ TYPED_ON_PURPOSE: dict[str, dict[str, Any]] = {
     "projectDb.tls.enabled": {"type": "boolean"},
     "tls.enabled": {"type": "boolean"},
     "server.limits.maxConcurrentStreams": {"type": "integer", "minimum": 1, "maximum": 10000},
-    "server.limits.keepaliveIntervalSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+    "server.limits.keepaliveIntervalSeconds": {"type": "integer", "minimum": 2, "maximum": 3600},
     "server.limits.keepaliveTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 600},
     "server.limits.maxHeaderListBytes": {"type": "integer", "minimum": 1024, "maximum": 1048576},
     "server.limits.maxConnectionAgeSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
