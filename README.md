@@ -321,5 +321,6 @@ to cleartext.
   `task` and `project-db` do not, and nothing in the estate selects on a
   ServiceAccount — the NetworkPolicies that exist select on pod labels. Matching
   the twin keeps the pair symmetric.
-- **It ships no `MIGRATION_NOTES.md`.** This module's operator steps are all in
-  `yadgarhq/deploy` and on GitHub.
+- **It ships no `MIGRATION_NOTES.md`.** This module's operator steps lived in the
+  retired `yadgarhq/deploy` (ADR-0803), whose estate layer is now
+  `yadgarhq/argocd`, and on GitHub.
