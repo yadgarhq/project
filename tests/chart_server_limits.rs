@@ -39,7 +39,7 @@ fn rows() -> [Row; 5] {
             "LISTEN_KEEPALIVE_INTERVAL_SECS",
             30,
             Some(ServerLimits::KEEPALIVE_INTERVAL_SECS),
-            (1, 3_600),
+            (2, 3_600),
         ),
         (
             "keepaliveTimeoutSeconds",
