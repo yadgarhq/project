@@ -208,11 +208,24 @@ value, and each names the key and the variable.
 boolean `false`, and `eq` on a bool against a string is a Go type error that
 names no key.
 
-The two cross-key refusals mirror the binary's own (`ClientAuthWithoutTls`,
-`NoClientCaFile`), so a values file that would crash-loop the pod is refused
-at render instead: a verifying mode needs the encrypted transport it runs
-inside, and a CA bundle to verify callers against.
+The cross-key refusal mirrors the binary's own `NoClientCaFile`, so a values
+file that would crash-loop the pod is refused at render instead: a verifying
+mode needs a CA bundle to verify callers against.
+
+WITH `tls.enabled` FALSE NONE OF THIS RUNS (yaadgaar #1497 option B, ADR-1918;
+ADR-0975 parity with iam). `templates/deployment.yaml` then renders the
+CONSTANT "off", because the binary refuses any other mode beside a cleartext
+listener (lifecycle `ClientAuthWithoutTls`, ADR-0854), so the user's value is
+ignored and not validated. The D80 all-off render, which merges
+`chart/ci/values.yaml` (`required`) and sets `tls.enabled` false, needs this.
+The schema still requires the key to be present.
+
+yaadgaar #1497: with TLS on, a mode other than `required` is refused while
+`networkPolicy.enabled` is false. `off` and `optional` let a caller with no
+client certificate through the handshake, and with the NetworkPolicy off
+nothing else limits who may reach the port.
 */}}
+{{- if .Values.tls.enabled }}
 {{- if not (hasKey .Values.tls "clientAuth") }}
 {{- fail (join "" (list
       "project: `tls.clientAuth` is absent. It renders LISTEN_TLS_CLIENT_AUTH, which "
@@ -232,20 +245,22 @@ inside, and a CA bundle to verify callers against.
 {{- fail (printf "project: `tls.clientAuth` must be \"off\", \"optional\" or \"required\" and is %s. It renders LISTEN_TLS_CLIENT_AUTH, which the binary reads exactly." (toJson .Values.tls.clientAuth)) }}
 {{- end }}
 {{- if ne .Values.tls.clientAuth "off" }}
-{{- if not .Values.tls.enabled }}
-{{- fail (printf (join "" (list
-      "project: `tls.clientAuth: %s` needs `tls.enabled: true`. A cleartext listener "
-      "cannot verify a client certificate, and the binary refuses the boot on "
-      "LISTEN_TLS_CLIENT_AUTH=%s with LISTEN_TLS_ENABLED=\"0\". Set `tls.enabled: true`, "
-      "or `tls.clientAuth: \"off\"`."))
-      .Values.tls.clientAuth .Values.tls.clientAuth) }}
-{{- end }}
 {{- if not .Values.tls.clientCaSecret }}
 {{- fail (printf (join "" (list
       "project: `tls.clientAuth: %s` verifies callers, so it needs `tls.clientCaSecret` "
       "— the Secret holding the CA bundle they are verified against, mounted at "
       "LISTEN_TLS_CLIENT_CA_FILE. The binary refuses the boot without it. Name the "
       "Secret, or set `tls.clientAuth: \"off\"`."))
+      .Values.tls.clientAuth) }}
+{{- end }}
+{{- end }}
+{{- if and (ne .Values.tls.clientAuth "required") (not (and (kindIs "map" .Values.networkPolicy) .Values.networkPolicy.enabled)) }}
+{{- fail (printf (join "" (list
+      "project: `tls.clientAuth: %s` is refused while `networkPolicy.enabled` is "
+      "false: it lets a caller with no client certificate through the "
+      "handshake, and with the NetworkPolicy off nothing else limits who may "
+      "reach project. Set `tls.clientAuth` to \"required\", or set "
+      "`networkPolicy.enabled` to true (yaadgaar 1497)."))
       .Values.tls.clientAuth) }}
 {{- end }}
 {{- end }}
