@@ -187,14 +187,17 @@ pub(super) fn recorded_scope(
 ///
 /// A NEW `Status` from the code and the message, not the client-side one
 /// itself: that one carries the store hop's response metadata, which is not
-/// this hop's to forward.
+/// this hop's to forward. It also drops the store's internal reason detail
+/// (yaadgaar 154), which is logged here as `reason` and counted.
 ///
 /// The owned-row verbs (`service/create.rs`, ADR-1784) relay through it too,
 /// with `op` naming which verb the store refused, so their log lines stay apart.
 pub(super) fn relay_refusal(status: Status, op: &str) -> Status {
+    let reason = super::refusal::store_reason(&status).as_str_name();
     tracing::warn!(
         op,
         code = ?status.code(),
+        reason,
         db_message = status.message(),
         "project-db refused the write"
     );

@@ -241,6 +241,7 @@ pub use sync::{SEEDER_PRINCIPAL, SYNC_CALLER};
 
 mod create;
 mod list;
+mod refusal;
 mod request_id;
 mod sync;
 
@@ -261,10 +262,15 @@ use request_id::{carrying, request_id_of};
 /// The field is `db_message` rather than `message` because the event's own text
 /// is already emitted under `message`, and a JSON object carrying one key twice
 /// loses one of the two values with nothing to say which.
+///
+/// The store's internal reason (yaadgaar 154) is logged as `reason` and counted
+/// by [`refusal::store_reason`]; the answer is chosen by the code alone.
 fn passthrough(status: Status, op: &str) -> Status {
+    let reason = refusal::store_reason(&status).as_str_name();
     tracing::warn!(
         op,
         code = ?status.code(),
+        reason,
         db_message = status.message(),
         "project-db returned an error"
     );
