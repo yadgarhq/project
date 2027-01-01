@@ -219,6 +219,11 @@ listener (lifecycle `ClientAuthWithoutTls`, ADR-0854), so the user's value is
 ignored and not validated. The D80 all-off render, which merges
 `chart/ci/values.yaml` (`required`) and sets `tls.enabled` false, needs this.
 The schema still requires the key to be present.
+
+yaadgaar #1497: with TLS on, a mode other than `required` is refused while
+`networkPolicy.enabled` is false. `off` and `optional` let a caller with no
+client certificate through the handshake, and with the NetworkPolicy off
+nothing else limits who may reach the port.
 */}}
 {{- if .Values.tls.enabled }}
 {{- if not (hasKey .Values.tls "clientAuth") }}
@@ -248,6 +253,15 @@ The schema still requires the key to be present.
       "Secret, or set `tls.clientAuth: \"off\"`."))
       .Values.tls.clientAuth) }}
 {{- end }}
+{{- end }}
+{{- if and (ne .Values.tls.clientAuth "required") (not (and (kindIs "map" .Values.networkPolicy) .Values.networkPolicy.enabled)) }}
+{{- fail (printf (join "" (list
+      "project: `tls.clientAuth: %s` is refused while `networkPolicy.enabled` is "
+      "false: it lets a caller with no client certificate through the "
+      "handshake, and with the NetworkPolicy off nothing else limits who may "
+      "reach project. Set `tls.clientAuth` to \"required\", or set "
+      "`networkPolicy.enabled` to true (yaadgaar 1497)."))
+      .Values.tls.clientAuth) }}
 {{- end }}
 {{- end }}
 

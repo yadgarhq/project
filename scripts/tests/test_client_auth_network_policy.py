@@ -1,16 +1,21 @@
 """yaadgaar #1497 (ADR-1918 option B, ADR-0975 parity with iam).
 
-WITH `tls.enabled` FALSE, project ignores `tls.clientAuth`: the chart does not
-validate it and renders LISTEN_TLS_CLIENT_AUTH as the constant "off", as iam
-does (ADR-0975). The binary refuses any other mode beside a cleartext listener
-(lifecycle `ClientAuthWithoutTls`, ADR-0854), so the constant is what lets the
-D80 all-off render, which merges `chart/ci/values.yaml` (`required`) and then
-sets every `enabled` key false, boot.
+TWO RULES, BOTH ON `tls.clientAuth`:
 
-The #1497 refusal of a non-`required` mode with TLS on and the NetworkPolicy
-off lands in a later change, after the parent chart's fixture moves (K-8 order).
+1. WITH `tls.enabled` TRUE, project refuses a `tls.clientAuth` other than
+   `"required"` while `networkPolicy.enabled` is false. `"off"` and
+   `"optional"` let a caller with no client certificate through the handshake,
+   and with the NetworkPolicy off nothing else limits who may reach the port.
+   The render refuses the pair and names both knobs.
 
-Run: python3 -m pytest scripts/tests/test_client_auth_tls_off.py -q
+2. WITH `tls.enabled` FALSE, project ignores `tls.clientAuth`: the chart does not
+   validate it and renders LISTEN_TLS_CLIENT_AUTH as the constant "off", as
+   iam does (ADR-0975). The binary refuses any other mode beside a cleartext
+   listener (lifecycle `ClientAuthWithoutTls`, ADR-0854), so the constant is
+   what lets the D80 all-off render, which merges `chart/ci/values.yaml` and
+   then sets every `enabled` key false, boot.
+
+Run: python3 -m pytest scripts/tests/test_client_auth_network_policy.py -q
 """
 
 from __future__ import annotations
@@ -21,7 +26,6 @@ import pytest
 import yaml
 
 from test_render_checks import CHART, helm
-
 
 CI_VALUES = CHART / "ci" / "values.yaml"
 VALUES = CHART / "values.yaml"
@@ -34,6 +38,9 @@ def deployment_env(stdout: str) -> dict[str, str]:
             return {item["name"]: item.get("value") for item in env}
     raise AssertionError("no Deployment in this render")
 
+REFUSAL = "while `networkPolicy.enabled` is false"
+
+
 def overlay(tmp_path: Path, body: dict) -> Path:
     path = tmp_path / "overlay.yaml"
     path.write_text(yaml.safe_dump(body))
@@ -42,6 +49,35 @@ def overlay(tmp_path: Path, body: dict) -> Path:
 
 def render(tmp_path: Path, body: dict):
     return helm("template", "x", str(CHART), "-f", str(CI_VALUES), "-f", str(overlay(tmp_path, body)))
+
+
+@pytest.mark.parametrize("mode", ["off", "optional"])
+def test_a_mode_other_than_required_with_policy_off_is_refused_naming_both_knobs(tmp_path, mode):
+    result = render(tmp_path, {"tls": {"clientAuth": mode}, "networkPolicy": {"enabled": False}})
+    assert result.returncode != 0, result.stdout
+    assert f"project: `tls.clientAuth: {mode}` is refused {REFUSAL}" in result.stderr, result.stderr
+    assert "`tls.clientAuth`" in result.stderr and "`networkPolicy.enabled`" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["off", "optional"])
+def test_a_mode_other_than_required_with_policy_unset_is_refused(tmp_path, mode):
+    """`values.yaml` ships `networkPolicy.enabled: false`, so the default is refused too."""
+    result = render(tmp_path, {"tls": {"clientAuth": mode}})
+    assert result.returncode != 0, result.stdout
+    assert REFUSAL in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("policy", [True, False])
+def test_required_renders_with_the_policy_on_or_off(tmp_path, policy):
+    result = render(tmp_path, {"tls": {"clientAuth": "required"}, "networkPolicy": {"enabled": policy, "clients": ["gateway"]}})
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("mode", ["off", "optional"])
+def test_a_mode_other_than_required_with_policy_on_renders(tmp_path, mode):
+    result = render(tmp_path, {"tls": {"clientAuth": mode}, "networkPolicy": {"enabled": True, "clients": ["gateway"]}})
+    assert result.returncode == 0, result.stderr
+    assert deployment_env(result.stdout)["LISTEN_TLS_CLIENT_AUTH"] == mode
 
 
 @pytest.mark.parametrize("mode", ["off", "optional", "required", "bogus"])

@@ -231,6 +231,10 @@ def test_projectdb_tls_enabled_false_renders_the_variable_too(tmp_path):
 LISTENER_ON = ("--set", "tls.enabled=true", "--set", "tls.certSecret=x")
 CA_SECRET = ("--set", "tls.clientCaSecret=caller-ca", "--set", "tls.clientCaSecretKey=ca.crt")
 CLIENT_AUTH_ENV = 'name: LISTEN_TLS_CLIENT_AUTH\n              value: "{}"'
+# yaadgaar #1497: with TLS on, a mode other than `required` is refused while
+# `networkPolicy.enabled` is false. A case that means to render `off` or
+# `optional` over TLS turns the policy on.
+POLICY_ON = ("--set", "networkPolicy.enabled=true", "--set", "networkPolicy.clients={gateway}")
 
 
 def render_without_schema(chart, *arguments):
@@ -254,8 +258,8 @@ def stated_values_without_client_auth(tmp_path, enabled: str) -> tuple:
 def test_ci_values_state_client_auth_required_with_a_client_ca():
     """`chart/ci/values.yaml` is what every shared gate renders with, so it
     must state the key. yaadgaar #1497 (ADR-1918): the value is `required`,
-    with the client CA the estate names, the posture every adopter source
-    states; D80's TLS-off render ignores it."""
+    with the client CA the estate names, so the default render (policy off)
+    passes the #1497 refusal; D80's TLS-off render ignores it."""
     import yaml
 
     ci = yaml.safe_load((CHART / "ci" / "values.yaml").read_text())
@@ -349,7 +353,7 @@ def test_restoring_a_schema_enum_reddens_the_bare_off_sentence(tmp_path):
 
 
 def test_client_auth_off_renders_with_tls_on():
-    result = render(CHART, *LISTENER_ON, "--set-string", "tls.clientAuth=off")
+    result = render(CHART, *LISTENER_ON, *POLICY_ON, "--set-string", "tls.clientAuth=off")
     assert result.returncode == 0, result.stderr
     assert CLIENT_AUTH_ENV.format("off") in result.stdout
 
@@ -367,7 +371,7 @@ def test_verifying_modes_render_the_mode_and_the_ca(tmp_path):
     """The expand's "not enforced yet" refusal is LIFTED: `optional` and
     `required` render, with the CA env, mount and volume."""
     for mode in ("optional", "required"):
-        result = render(CHART, *LISTENER_ON, *CA_SECRET, "--set-string", f"tls.clientAuth={mode}")
+        result = render(CHART, *LISTENER_ON, *CA_SECRET, *POLICY_ON, "--set-string", f"tls.clientAuth={mode}")
         assert result.returncode == 0, result.stderr
         assert "not enforced yet" not in result.stderr
         assert CLIENT_AUTH_ENV.format(mode) in result.stdout
@@ -406,7 +410,7 @@ def test_client_auth_is_ignored_and_renders_off_with_tls_off(tmp_path):
 
 
 def test_client_ca_secret_set_renders_the_ca_file_env_and_mount():
-    result = render(CHART, *LISTENER_ON, *CA_SECRET, "--set-string", "tls.clientAuth=off")
+    result = render(CHART, *LISTENER_ON, *CA_SECRET, *POLICY_ON, "--set-string", "tls.clientAuth=off")
     assert result.returncode == 0, result.stderr
     assert "LISTEN_TLS_CLIENT_CA_FILE" in result.stdout
     assert "name: client-ca" in result.stdout
@@ -427,7 +431,7 @@ def test_client_ca_secret_empty_string_renders_no_mount():
     state, the same rule every other optional Secret name in this chart
     follows, and must not render `secretName: ""`."""
     result = render(
-        CHART, *LISTENER_ON, "--set-string", "tls.clientAuth=off", "--set-string", "tls.clientCaSecret="
+        CHART, *LISTENER_ON, *POLICY_ON, "--set-string", "tls.clientAuth=off", "--set-string", "tls.clientCaSecret="
     )
     assert result.returncode == 0, result.stderr
     assert "LISTEN_TLS_CLIENT_CA_FILE" not in result.stdout
